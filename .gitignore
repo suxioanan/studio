@@ -1,0 +1,31 @@
+# Local configuration and private credentials
+.env
+.env.*
+*.env
+!/.env.example
+!/config/llm.env
+*.key
+*.pem
+*.p12
+*.pfx
+/deploy/caddy/Caddyfile.lan
+
+# Installed dependencies and compiled output
+/.venv/
+node_modules/
+/web/dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.tsbuildinfo
+
+# Downloaded models and generated runtime files
+/models/
+/cache/
+/data/
+/logs/
+/run/
+/reports/
+
+# OS metadata
+.DS_Store

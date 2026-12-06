@@ -1,0 +1,6 @@
+{$STUDIO_ORIGIN} {
+    request_body {
+        max_size 101MB
+    }
+    reverse_proxy 127.0.0.1:8765
+}

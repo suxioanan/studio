@@ -1,0 +1,25 @@
+[project]
+name = "studio-voice"
+version = "1.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "mlx-audio",
+    "misaki[en,ja,zh]",
+    "huggingface-hub",
+    "onnxruntime",
+    "fastapi>=0.165.2",
+    "uvicorn>=0.55.0",
+    "python-multipart>=0.0.34",
+    "argon2-cffi>=25.1.0",
+    "openai>=3.65.0",
+    "httpx>=0.29.0",
+    "websockets>=17.4",
+    "unidic-lite>=1.0.8",
+    "en-core-web-sm",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
