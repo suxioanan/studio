@@ -35,7 +35,8 @@ def verify(client):
     clip.raise_for_status()
     cue = (np.clip(Engines.decode(clip.content), -1, 1) * 32767).astype("<i2").tobytes()
     with client.websocket_connect("/v1/realtime", headers=ORIGIN) as socket:
-        assert socket.receive_json()["llm"], "No LLM configured"
+        ready = socket.receive_json()
+        assert ready["llm"] and ready["button_interrupt"]
         rounds = []
         for turn in range(5):
             for offset in range(0, len(pcm), 1024):
@@ -93,6 +94,45 @@ def verify(client):
                     break
         print(f"Injected speech to server interruption event: {time.monotonic() - interruption_start:.3f}s "
               "(unpaced PCM, excludes browser playback)", flush=True)
+
+        # Manually stop the current reply, then ask an ordinary question on the same socket.
+        old_turn = event["turn"]
+        def expect_ack(target, status):
+            socket.send_json({"type": "interrupt", "turn": target})
+            while True:
+                packet = socket.receive()
+                if packet.get("text"):
+                    event = json.loads(packet["text"])
+                    assert event["type"] not in ("error", "speech.start"), event
+                    if event["type"] == "reply.interrupted":
+                        assert (event["turn"], event["status"]) == (target, status)
+                        return
+        expect_ack(old_turn, "interrupted")
+        expect_ack(old_turn, "already_interrupted")
+        for offset in range(0, len(pcm), 1024):
+            socket.send_bytes(pcm[offset:offset + 1024].ljust(1024, b"\0"))
+        socket.send_json({"type": "commit"})
+        new_turn = None
+        got_audio = False
+        while True:
+            packet = socket.receive()
+            if packet.get("bytes"):
+                assert new_turn is not None, "Old audio after interrupt acknowledgement"
+                got_audio = True
+                continue
+            event = json.loads(packet["text"])
+            assert event["type"] != "error", event
+            if event["type"] == "speech.start":
+                new_turn = event["turn"]
+                assert new_turn == old_turn + 1
+                socket.send_json({"type": "interrupt", "turn": old_turn})
+            elif event["type"] == "reply.interrupted":
+                assert event["turn"] == old_turn and event["status"] == "ignored"
+            else:
+                assert event["turn"] == new_turn
+            if event["type"] == "reply.done":
+                assert got_audio
+                break
 
 
 if __name__ == "__main__":

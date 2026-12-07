@@ -43,8 +43,11 @@ class ReplyPlayback:
         self.client_playing = False
         self.audio_ends_at = 0.0
 
-    def sent_audio(self, pcm):
+    def begin(self):
         self.sending = True
+
+    def sent_audio(self, pcm):
+        self.begin()
         # PCM is 24 kHz signed 16-bit mono.
         self.audio_ends_at = max(self.audio_ends_at, time.monotonic()) + len(pcm) / 48000
 
@@ -151,7 +154,7 @@ def phrase_boundary(text, first):
         if (8 <= len(head) <= 55 and safe(match.start()) and not INCOMPLETE_START.search(head)
                 and not INCOMPLETE_END.search(head)
                 and not (match.group() in ",:" and head[-1:].isdigit() and (not tail or tail[:1].isdigit()))):
-            if first or len(text) >= 48:
+            if first or len(head) >= 16 or len(text) >= 48:
                 boundaries.append((match.end(), "clause"))
     if boundaries:
         return min(boundaries)[0]
@@ -192,6 +195,32 @@ async def reply_phrases(client, model, messages, mark, *, disable_thinking=False
         yield pending
 
 
+async def speech_phrases(queue):
+    """Keep short comma-separated lists together, with a bounded wait for streamed text."""
+    phrase = await queue.get()
+    while phrase is not None:
+        if isinstance(phrase, Exception):
+            raise phrase
+        deadline = asyncio.get_running_loop().time() + 0.18
+        following = None
+        have_following = False
+        while len(phrase) < 44 and not SENTENCE_END.search(phrase):
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                following = await asyncio.wait_for(queue.get(), remaining)
+            except TimeoutError:
+                break
+            have_following = True
+            if not isinstance(following, str) or len(phrase) + len(following) > 56:
+                break
+            phrase += following
+            have_following = False
+        yield phrase
+        phrase = following if have_following else await queue.get()
+
+
 async def realtime(socket: WebSocket, *, dialog: bool):
     from .main import actor, infer, ready, store
 
@@ -217,7 +246,9 @@ async def realtime(socket: WebSocket, *, dialog: bool):
     config = llm_config()
     llm_enabled = bool(dialog and config["base_url"] and config["model"])
     disable_thinking = os.getenv("LLM_DISABLE_THINKING") == "1"
+    partial_enabled = not (dialog and state.runtime.device == "CPU")
     generation = 0
+    interrupted_turn = None
     playback = ReplyPlayback()
     candidate_utterance = False
     confirmation = None
@@ -227,6 +258,8 @@ async def realtime(socket: WebSocket, *, dialog: bool):
 
     async def emit(event, **fields):
         async with send_lock:
+            if fields.get("turn") == interrupted_turn and interrupted_turn is not None and event != "reply.interrupted":
+                return
             await socket.send_json({"type": event, **fields})
 
     async def recognize(raw, final, mark, *, persist=True):
@@ -262,6 +295,8 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                 await emit("metrics.turn", turn=turn, endpoint=endpoint_type, timings_ms=measures)
 
         try:
+            if final and turn == generation:
+                await emit("speech.end", turn=turn)
             text = confirmed_text if confirmed_text is not None else await recognize(raw, final, mark)
             if turn != generation:
                 return
@@ -287,26 +322,28 @@ async def realtime(socket: WebSocket, *, dialog: bool):
             async with AsyncOpenAI(base_url=config["base_url"], api_key=config["api_key"] or "local",
                                    timeout=30, max_retries=0) as client:
                 async def read_reply():
-                    async for phrase in reply_phrases(
-                        client, config["model"], conversation, mark, disable_thinking=disable_thinking,
-                    ):
-                        await phrases.put(phrase)
-                    await phrases.put(None)
+                    try:
+                        async for phrase in reply_phrases(
+                            client, config["model"], conversation, mark, disable_thinking=disable_thinking,
+                        ):
+                            await phrases.put(phrase)
+                    except Exception as error:
+                        await phrases.put(error)
+                    else:
+                        await phrases.put(None)
+
+                async def save_audio(phrase, audio):
+                    try:
+                        await asyncio.to_thread(store(socket).save, owner, "tts", phrase, audio)
+                    except (OSError, sqlite3.Error) as error:
+                        logger.warning("Realtime turn=%s audio history save failed: %s",
+                                       turn, type(error).__name__)
 
                 reader = asyncio.create_task(read_reply())
+                saving = None
                 try:
-                    while True:
-                        stage = "llm"
-                        take = asyncio.create_task(phrases.get())
-                        try:
-                            done, _ = await asyncio.wait((take, reader), return_when=asyncio.FIRST_COMPLETED)
-                            if reader in done:
-                                reader.result()
-                            phrase = await take
-                        finally:
-                            if not take.done():
-                                take.cancel()
-                        if phrase is None or turn != generation:
+                    async for phrase in speech_phrases(phrases):
+                        if turn != generation:
                             break
                         reply.append(phrase)
                         await emit("reply.delta", text=phrase, turn=turn, voice=voice)
@@ -323,7 +360,7 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                         mark("tts_queued")
                         audio = await infer(socket, "tts", synth)
                         async with send_lock:
-                            if turn != generation:
+                            if turn != generation or turn == interrupted_turn:
                                 return
                             pcm = audio[44:]
                             playback.sent_audio(pcm)
@@ -334,17 +371,18 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                         if not first_pcm_reported:
                             first_pcm_reported = True
                             await publish_timings()
-                        try:
-                            await asyncio.to_thread(store(socket).save, owner, "tts", phrase, audio)
-                        except (OSError, sqlite3.Error) as error:
-                            logger.warning("Realtime turn=%s audio history save failed: %s",
-                                           turn, type(error).__name__)
+                        if saving is not None:
+                            await saving
+                        saving = asyncio.create_task(save_audio(phrase, audio))
+                        stage = "llm"
                 finally:
                     if not reader.done():
                         reader.cancel()
                     await asyncio.gather(reader, return_exceptions=True)
+                    if saving is not None:
+                        await saving
             if turn == generation and not first_pcm_reported:
-                await emit("error", message="模型未生成可播报的回复")
+                await emit("error", message="本轮未生成可播报的回复，可以继续讲话", stage="tts", turn=turn)
                 return
             if turn == generation:
                 playback.finish()
@@ -359,7 +397,8 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                                type(error).__name__, getattr(error, "status_code", None))
                 message = ("后续语音合成失败，已收到的音频会继续播放"
                            if stage == "tts" and audio_chunks else "实时处理失败，请检查模型状态或 LLM 配置")
-                await emit("error", message=message, stage=stage, turn=turn)
+                if final:
+                    await emit("error", message=message, stage=stage, turn=turn)
         finally:
             if final and turn == generation:
                 playback.finish()
@@ -374,6 +413,23 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                 pending.cancel()
         await emit("speech.start", turn=turn)
         return turn
+
+    async def button_interrupt(target):
+        nonlocal interrupted_turn, segmenter, candidate_utterance
+        if type(target) is not int or target < 1 or target != generation:
+            status = "ignored"
+        elif target == interrupted_turn:
+            status = "already_interrupted"
+        else:
+            interrupted_turn = target
+            for pending in (task, partial, confirmation):
+                if pending and not pending.done():
+                    pending.cancel()
+            playback.reset()
+            segmenter = Segmenter(state.engines.vad)
+            candidate_utterance = False
+            status = "interrupted"
+        await emit("reply.interrupted", turn=target if type(target) is int else None, status=status)
 
     async def confirm_interruption(raw, turn, endpoint, last_voice, endpoint_type):
         nonlocal task
@@ -390,6 +446,8 @@ async def realtime(socket: WebSocket, *, dialog: bool):
             return
         new_turn = await interrupt()
         if new_turn == generation:
+            if llm_enabled:
+                playback.begin()
             task = asyncio.create_task(process(raw, new_turn, True, endpoint, last_voice, endpoint_type,
                                                confirmed_text=text, timings=timings))
 
@@ -405,12 +463,14 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                 confirmation = asyncio.create_task(confirm_interruption(
                     raw, generation, endpoint, last_voice, endpoint_type))
         else:
+            if llm_enabled:
+                playback.begin()
             task = asyncio.create_task(process(raw, generation, True, endpoint, last_voice, endpoint_type))
 
     try:
         await socket.accept()
         await emit("ready", input_rate=SAMPLE_RATE, output_rate=24000, frame_bytes=FRAME_BYTES,
-                   llm=llm_enabled, playback_guard=dialog)
+                   llm=llm_enabled, playback_guard=dialog, button_interrupt=dialog)
         while True:
             packet = await asyncio.wait_for(socket.receive(), timeout=120)
             if packet["type"] == "websocket.disconnect":
@@ -428,7 +488,7 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                         if confirmation and not confirmation.done():
                             confirmation.cancel()
                         await interrupt()
-                elif event == "partial" and not candidate_utterance and (not partial or partial.done()):
+                elif event == "partial" and partial_enabled and not candidate_utterance and (not partial or partial.done()):
                     partial = asyncio.create_task(process(audio, generation, False))
                 elif event == "end":
                     finish_utterance(audio, "vad")
@@ -440,9 +500,11 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                 if isinstance(command, dict) and command.get("type") == "commit":
                     if audio := segmenter.flush():
                         finish_utterance(audio, "commit")
+                elif dialog and isinstance(command, dict) and command.get("type") == "interrupt":
+                    await button_interrupt(command.get("turn"))
                 elif (dialog and isinstance(command, dict) and command.get("type") == "playback"
                       and isinstance(command.get("active"), bool)):
-                    if "turn" not in command or command["turn"] == generation:
+                    if interrupted_turn != generation and ("turn" not in command or command["turn"] == generation):
                         playback.report(command["active"])
                 else:
                     await emit("error", message="未知实时指令")
