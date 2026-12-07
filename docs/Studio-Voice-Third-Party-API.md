@@ -137,7 +137,7 @@ SDK 的 `with_streaming_response` 控制客户端读取 HTTP 响应的方式。�
 2. 发送**二进制**音频消息。每条恰好 **1024 字节**，即 512 个采样、32 ms，格式为 **16 kHz 单声道 PCM16 小端**。按采集速率发送。末帧不足时补零。音频帧应去掉 WAV 文件头。
 3. Silero 可自动判定一句结束。文件发送完后可发**文本 JSON** `{"type":"commit"}` 请求结束已检测到的当前语音段。若没有检测到有效语音，此指令可能不产生字幕。聊天时客户端应持续接收服务器消息，再继续发送下一轮录音。
 
-收到 `ready.playback_guard=true` 的对话客户端可在开始播放回复时发送 `{"type":"playback","active":true}`，播放结束或清空播放队列时发送 `{"type":"playback","active":false}`。两条消息都可以附带当前 `turn`，以便服务端忽略过期的播放状态。服务端在回复已经开始发送音频后会持续保护该回复，单个片段结束或客户端未报告播放状态时仍会生效。播报期间服务器先识别符合声学门槛的候选语音，期间继续播放。只有确认候选语音含「等一下」「停一下」等打断提示词时，才发送带新轮次的 `speech.start`。被忽略的候选声音不会进入对话或历史。
+收到 `ready.playback_guard=true` 的对话客户端可在开始播放回复时发送 `{"type":"playback","active":true}`，播放结束或清空播放队列时发送 `{"type":"playback","active":false}`。两条消息都可以附带当前 `turn`，以便服务端忽略过期的播放状态。等待回复或播报期间，服务端先按音量和持续时间筛选候选语音，再后台识别。确认候选语音是提问、直接请求或含打断提示词时，才发送新轮次的 `speech.start`。连续讲话时可约每秒检查已收到的片段，前一次确认未完成时不重复提交，无需等用户说完。确认期间原回复继续输出，忽略的候选语音不写进历史。
 
 当对话连接声明 `ready.button_interrupt=true` 时，用户点打断按钮后，客户端立即清空本地待播音频，同时发送 `{"type":"interrupt","turn":1}`。`turn` 取本次连接中用户所打断的回答轮次。服务端取消该轮后续输出、解除播放保护，并返回 `{"type":"reply.interrupted","turn":1,"status":"interrupted"}`。当前轮重复请求返回 `already_interrupted`，过期、未来或无效轮次返回 `ignored`。回执保留同一条连接；下一次真实讲话才触发新的 `speech.start`。客户端可在发出指令后继续顺序发送麦克风帧，无须等待旧轮的 `reply.done`。对未声明能力的连接，客户端仅在本地停止播放。
 
@@ -149,6 +149,7 @@ SDK 的 `with_streaming_response` 控制客户端读取 HTTP 响应的方式。�
 |---|---|
 | `ready` | `input_rate`、`output_rate`、`frame_bytes` 描述音频格式。若 `llm=false`，只处理实时转录。 |
 | `speech.start` | `turn` 表示检测到新的用户语音轮次。收到后立即停止并清空旧轮次待播放的音频。 |
+| `speech.end` | `turn`。本轮音频已提交识别，客户端可显示正在识别。 |
 | `transcript.partial` | `turn`、`text`。滚动估计，可能重复或变化，用于替换临时字幕。 |
 | `transcript.final` | `turn`、`text`。本轮最终识别结果。 |
 | `reply.delta` | `turn`、`text`、`voice`。按顺序追加 `text` 到本轮回复，`voice` 是本轮播报音色 ID。 |

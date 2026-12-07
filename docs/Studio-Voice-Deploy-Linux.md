@@ -69,6 +69,6 @@ export PYTHONPATH="$PWD/src" HF_HUB_OFFLINE=1
 .venv/bin/python scripts/verify_api.py
 ```
 
-先确认「概览」中显示的设备与配置一致，再验证文件识别、合成试听、回复声音和 WebSocket。若使用 CUDA，须在目标机器执行本段的实际识别测试，覆盖权重加载和 CUDA 卷积依赖。服务端基准可运行 `.venv/bin/python scripts/benchmark.py`，以目标机器数据评估实时延迟。
+先确认「概览」中显示的设备与配置一致，再验证文件识别、合成试听、回复声音和 WebSocket。若使用 CUDA，须在目标机器执行本段的实际识别测试，覆盖权重加载和 CUDA 卷积依赖。服务端基准可运行 `.venv/bin/python scripts/benchmark.py`，以目标机器数据评估实时延迟。 Linux CPU 如需固定 Whisper 线程数，可在 `config/runtime.env` 设置 `STUDIO_ASR_CPU_THREADS`。从 0（使用库默认）和几个候选值做对照，按目标机实测结果选择。
 
 局域网普通 HTTP 可使用文件调试。远程麦克风请按 [HTTP 与 HTTPS 配置](Studio-Voice-HTTP-HTTPS.md) 使用浏览器信任的 HTTPS 或 SSH 本地转发。第三方调用示例见 [API 对接文档](Studio-Voice-Third-Party-API.md)。

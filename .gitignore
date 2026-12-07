@@ -29,4 +29,17 @@ __pycache__/
 
 # OS metadata
 .DS_Store
+
+# Project-local TLS certificates and keys
+/certs/
+/.idea/
+/src/studio_voice/backends.py
+/deploy/caddy/Caddyfile.dual
+/scripts/generate_certs.sh
+/config/https.env.example
+/scripts/https.sh
+/config/runtime.env.example
+/src/studio_voice/runtime.py
+/src/studio_voice/sample.py
+/scripts/verify_barge_in.py
 /.idea/

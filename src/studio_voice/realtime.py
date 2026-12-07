@@ -15,10 +15,10 @@ from fastapi import HTTPException, WebSocket
 FRAME_BYTES = 1024
 SAMPLE_RATE = 16000
 MAX_FRAMES = 375
-BARGE_IN_FRAMES = 10  # 320 ms of qualifying speech.
-BARGE_IN_WINDOW = 13
-BARGE_IN_SCORE = 0.70
-BARGE_IN_RMS = 0.032
+BARGE_IN_FRAMES = 5  # Allow short spoken commands to reach semantic confirmation.
+BARGE_IN_WINDOW = 10
+BARGE_IN_SCORE = 0.65
+BARGE_IN_RMS = 0.007
 logger = logging.getLogger(__name__)
 
 
@@ -59,8 +59,9 @@ class ReplyPlayback:
         if not active and not self.sending:
             self.audio_ends_at = min(self.audio_ends_at, time.monotonic())
 
-    def protected(self):
+    def speech_gate_required(self):
         return self.sending or self.client_playing or time.monotonic() < self.audio_ends_at + 0.45
+
 
 
 class Segmenter:
@@ -127,8 +128,25 @@ INTERRUPTION_CUE = re.compile(
 )
 
 
+def is_stop_command(text):
+    compact = re.sub(r"[\s，。！？、；：,.!?;:「」“”]", "", text)
+    return bool(re.fullmatch(r"(?:(?:打[断斷](?:一下)?|不[对對]|停一下|暂停(?:一下)?|暫停(?:一下)?))+", compact))
+
+
 def is_interruption(text):
-    return bool(INTERRUPTION_CUE.match(text.lstrip(" \t\r\n，。！？、；：,.!?;:「“")))
+    if is_stop_command(text):
+        return True
+    spoken = text.strip().lstrip("，。！？、；：,.!?;:「“")
+    if INTERRUPTION_CUE.match(spoken):
+        return True
+    if sum(char.isalnum() for char in spoken) < 4:
+        return False
+    return bool(re.search(
+        r"[？?]$|[吗嗎么麼呢][。！!？?]?$|为什么|為什麼|什么|什麼|怎么|怎麼|"
+        r"多少|哪里|哪裡|哪儿|哪兒|星期几|星期幾|几点|幾點|能不能|可不可以|"
+        r"^(?:请问|請問|请你|請你|帮我|幫我|告诉我|告訴我|你先听我|你先聽我|听我说|聽我說|我想补充|我想補充|我的意思是)",
+        spoken,
+    ))
 
 
 SENTENCE_END = re.compile(r"[。！？；!?\n]|\.(?=\s)")
@@ -252,6 +270,8 @@ async def realtime(socket: WebSocket, *, dialog: bool):
     playback = ReplyPlayback()
     candidate_utterance = False
     confirmation = None
+    early_confirmation = None
+    utterance = 0
     task = None
     partial = None
     send_lock = asyncio.Lock()
@@ -422,7 +442,7 @@ async def realtime(socket: WebSocket, *, dialog: bool):
             status = "already_interrupted"
         else:
             interrupted_turn = target
-            for pending in (task, partial, confirmation):
+            for pending in (task, partial, confirmation, early_confirmation):
                 if pending and not pending.done():
                     pending.cancel()
             playback.reset()
@@ -431,7 +451,7 @@ async def realtime(socket: WebSocket, *, dialog: bool):
             status = "interrupted"
         await emit("reply.interrupted", turn=target if type(target) is int else None, status=status)
 
-    async def confirm_interruption(raw, turn, endpoint, last_voice, endpoint_type):
+    async def confirm_interruption(raw, turn, utterance_id, endpoint, last_voice, endpoint_type):
         nonlocal task
         timings = {}
         try:
@@ -442,14 +462,32 @@ async def realtime(socket: WebSocket, *, dialog: bool):
         except Exception as error:
             logger.info("Barge-in confirmation skipped: %s", type(error).__name__)
             return
-        if turn != generation or not is_interruption(text):
+        if turn != generation or utterance_id != utterance or not is_interruption(text):
             return
         new_turn = await interrupt()
+        if is_stop_command(text):
+            return
         if new_turn == generation:
             if llm_enabled:
                 playback.begin()
             task = asyncio.create_task(process(raw, new_turn, True, endpoint, last_voice, endpoint_type,
                                                confirmed_text=text, timings=timings))
+
+    async def check_open_utterance(raw, turn, utterance_id):
+        nonlocal candidate_utterance
+        try:
+            text = await recognize(raw, True, lambda _: None, persist=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.info("Early barge-in confirmation skipped: %s", type(error).__name__)
+            return
+        if (turn != generation or utterance_id != utterance or
+                not candidate_utterance or not is_interruption(text)):
+            return
+        # Clear the old reply now and leave the active input buffer intact.
+        candidate_utterance = False
+        await interrupt()
 
     def finish_utterance(raw, endpoint_type):
         nonlocal task, confirmation, candidate_utterance
@@ -459,9 +497,12 @@ async def realtime(socket: WebSocket, *, dialog: bool):
         last_voice = segmenter.last_voiced_at
         if candidate_utterance:
             candidate_utterance = False
-            if not confirmation or confirmation.done():
-                confirmation = asyncio.create_task(confirm_interruption(
-                    raw, generation, endpoint, last_voice, endpoint_type))
+            if early_confirmation and not early_confirmation.done():
+                early_confirmation.cancel()
+            if confirmation and not confirmation.done():
+                confirmation.cancel()
+            confirmation = asyncio.create_task(confirm_interruption(
+                raw, generation, utterance, endpoint, last_voice, endpoint_type))
         else:
             if llm_enabled:
                 playback.begin()
@@ -480,14 +521,20 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                 if len(raw) != FRAME_BYTES:
                     await socket.close(code=1003)
                     break
-                protected = playback.protected()
+                protected = playback.speech_gate_required()
                 event, audio = await asyncio.to_thread(segmenter.feed, raw, protected)
                 if event == "start":
-                    candidate_utterance = protected or playback.protected()
+                    utterance += 1
+                    if early_confirmation and not early_confirmation.done():
+                        early_confirmation.cancel()
+                    candidate_utterance = protected or playback.speech_gate_required()
                     if not candidate_utterance:
                         if confirmation and not confirmation.done():
                             confirmation.cancel()
                         await interrupt()
+                elif event == "partial" and candidate_utterance:
+                    if not early_confirmation or early_confirmation.done():
+                        early_confirmation = asyncio.create_task(check_open_utterance(audio, generation, utterance))
                 elif event == "partial" and partial_enabled and not candidate_utterance and (not partial or partial.done()):
                     partial = asyncio.create_task(process(audio, generation, False))
                 elif event == "end":
@@ -512,7 +559,7 @@ async def realtime(socket: WebSocket, *, dialog: bool):
         await socket.close(code=1000)
     finally:
         state.realtime_connections -= 1
-        for pending in (task, partial, confirmation):
+        for pending in (task, partial, confirmation, early_confirmation):
             if pending:
                 pending.cancel()
-        await asyncio.gather(*(pending for pending in (task, partial, confirmation) if pending), return_exceptions=True)
+        await asyncio.gather(*(pending for pending in (task, partial, confirmation, early_confirmation) if pending), return_exceptions=True)
