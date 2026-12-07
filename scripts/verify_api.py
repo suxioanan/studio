@@ -113,13 +113,22 @@ def verify(client):
                 pass
 
             async def __aiter__(self):
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="。"))])
                 yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="你好。"))])
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="请继续。"))])
 
         create = AsyncMock(return_value=MockStream())
+        save = app.state.store.save
+
+        def save_with_one_failure(owner, kind, text, audio):
+            if kind == "tts" and text == "请继续。":
+                raise OSError("isolated history write failure")
+            return save(owner, kind, text, audio)
         with patch.dict(os.environ, {"LLM_BASE_URL": "http://127.0.0.1:1/v1", "LLM_MODEL": "fixture"}):
             with (
                 patch("openai.AsyncOpenAI", return_value=AsyncMock()) as mock_llm,
                 patch.object(app.state.engines, "synthesize", wraps=app.state.engines.synthesize) as rendered,
+                patch.object(app.state.store, "save", side_effect=save_with_one_failure) as saved,
             ):
                 mock_llm.return_value.__aenter__.return_value.chat.completions.create = create
                 with client.websocket_connect("/v1/realtime", headers={**auth, **ORIGIN}) as ws:
@@ -127,11 +136,12 @@ def verify(client):
                     for offset in range(0, len(pcm), 1024):
                         ws.send_bytes(pcm[offset:offset + 1024].ljust(1024, b"\0"))
                     ws.send_json({"type": "commit"})
-                    received_audio = None
+                    received_audio = []
+                    completed = None
                     for _ in range(20):
                         packet = ws.receive()
                         if packet.get("bytes"):
-                            received_audio = packet["bytes"]
+                            received_audio.append(packet["bytes"])
                         elif "text" in packet:
                             import json
                             event = json.loads(packet["text"])
@@ -139,10 +149,17 @@ def verify(client):
                             if event["type"] == "reply.delta":
                                 assert event["voice"] == selected_voice
                             if event["type"] == "reply.done":
+                                completed = event
                                 break
-                    assert received_audio and create.await_count
-                rendered.assert_called_once_with("你好。", selected_voice, "z", 1.1)
-                assert len(received_audio) > 1000 and len(received_audio) % 2 == 0
+                    assert completed and completed["audio_chunks"] == len(received_audio) == 2
+                    assert completed["audio_ms"] == round(sum(map(len, received_audio)) / 48, 1)
+                    assert create.await_count == 1
+                assert [call.args for call in rendered.call_args_list] == [
+                    ("你好。", selected_voice, "z", 1.1), ("请继续。", selected_voice, "z", 1.1),
+                ]
+                assert any(call.args[1:3] == ("tts", "请继续。") for call in saved.call_args_list)
+                assert all(len(audio) > 1000 and len(audio) % 2 == 0 for audio in received_audio)
+        print("Verified that failed history storage does not drop already-synthesized audio.")
         print("Verified all 8 previews, persistence, and real realtime PCM from the selected voice.")
         print("Verified streamed LLM fixture and real Kokoro reply audio.")
         print("Verified realtime PCM transcription with the real models.")

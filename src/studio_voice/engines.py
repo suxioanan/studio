@@ -2,15 +2,20 @@ import io
 import re
 import subprocess
 import wave
-from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-from mlx_audio.stt.utils import load as load_asr
-from mlx_audio.tts.utils import load as load_tts
-
-ASR = "whisper-large-v3-turbo"
-TTS = "kokoro-82m"
+from .backends import (
+    ASR,
+    OUTPUT_RATE,
+    TTS,
+    LinuxCPUBackend,
+    LinuxCUDABackend,
+    MetalBackend,
+    SpeechBackend,
+    installed_voices,
+)
+from .runtime import Runtime
 
 
 WEEKDAY_QUESTION = re.compile(r"(今天|明天|昨天|后天|前天)(是)?(星期|礼拜|禮拜)节[。！？!?]?")
@@ -31,9 +36,13 @@ def correct_transcription(text, language):
 
 class Engines:
     def __init__(self, root):
-        self.asr = load_asr(str(root / "asr" / ASR))
-        self.tts = load_tts(str(root / "tts/kokoro-82m-4bit"))
-        self.voices = sorted(path.stem for path in (root / "tts/kokoro-82m-4bit/voices").glob("*.safetensors"))
+        runtime = Runtime.detect()
+        runtime.check_cuda()
+        self.device = runtime.device
+        self.voices = installed_voices(root, runtime)
+        backends = {("mac", True): MetalBackend, ("linux", False): LinuxCPUBackend,
+                    ("linux", True): LinuxCUDABackend}
+        self.backend: SpeechBackend = backends[runtime.platform, runtime.gpu_enabled](root)
         self.vad = ort.InferenceSession(str(root / "vad/silero-vad.onnx"), providers=["CPUExecutionProvider"])
 
     @staticmethod
@@ -49,27 +58,24 @@ class Engines:
         return samples
 
     def transcribe(self, raw, language, temperature):
-        result = self.asr.generate(self.decode(raw), language=language, temperature=temperature, verbose=False)
-        return correct_transcription(result.text, language)
+        return self.transcribe_samples(self.decode(raw), language, temperature)
+
+    def transcribe_samples(self, samples, language, temperature):
+        text = self.backend.transcribe(samples, language, temperature)
+        return correct_transcription(text, language)
 
     def speech_frames(self, text, voice, language, speed):
         if voice not in self.voices:
             raise ValueError("未知音色")
-        if language == "j":
-            import unidic
-            import unidic_lite
-
-            if not (Path(unidic.DICDIR) / "mecabrc").is_file():
-                unidic.DICDIR = unidic_lite.DICDIR
-        for segment in self.tts.generate(text, voice=voice, speed=speed, lang_code=language):
-            pcm = (np.clip(np.asarray(segment.audio), -1, 1) * 32767).astype("<i2")
+        for audio in self.backend.speech(text, voice, language, speed):
+            pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2")
             if pcm.size:
                 yield pcm.tobytes()
 
     def wav(self, frames):
         buffer = io.BytesIO()
         with wave.open(buffer, "wb") as output:
-            output.setparams((1, 2, self.tts.config.sample_rate, 0, "NONE", "not compressed"))
+            output.setparams((1, 2, OUTPUT_RATE, 0, "NONE", "not compressed"))
             for frame in frames:
                 output.writeframes(frame)
             if not output.getnframes():

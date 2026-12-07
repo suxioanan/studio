@@ -1,70 +1,74 @@
-# Studio Voice Linux 部署与接入
+# Studio Voice Linux 原生部署与迁移
 
-当前完整语音后端依赖 Apple Silicon 的 MLX/Metal。现有 Linux 部署可由 Linux 主机承担客户端、网关或 LLM 服务，Apple Silicon Mac 承担 Whisper、Kokoro 和 Silero。ARM64 Linux 的 CPU 架构与 Apple Silicon 相近，但当前项目仍需要 macOS 的 Metal 运行环境。
+Linux 直接运行 Studio Voice 的 API、控制台、实时 PCM、模型和存储。CPU 模式使用 CTranslate2 INT8 识别。NVIDIA 模式使用 CTranslate2 CUDA FP16 识别。两种模式均使用 Kokoro ONNX CPU 合成，以及 Silero ONNX CPU 检测语音。
 
-## 1. 部署模型服务
+## 1. 准备目标机
 
-在 Apple Silicon Mac 按 [macOS 部署与迁移](Studio-Voice-Deploy-macOS.md) 初始化项目。历史数据使用 Studio Voice 自带的备份和恢复脚本迁移。确认 Mac 上 `/ready` 返回就绪，再接入 Linux 主机。
-
-LLM 可位于 Linux 服务器。确认 Linux 上的 OpenAI 兼容端点可从 Mac 访问，在 Mac 的启动环境配置其 `LLM_BASE_URL` 和 `LLM_MODEL`，服务需要认证时设置 `LLM_API_KEY`。配置缺失时仍可独立使用语音 API 和实时转录。
-
-## 2. 从 Linux 验收
-
-将示例地址换成目标 Mac 的局域网地址。需先在控制台创建 API Key，并把密钥注入当前终端环境。
+建议从使用 glibc 的 Debian 或 Ubuntu 开始。准备 Python 3.12、uv、Node.js（建议 22.12 或更新版本）、npm 和如下系统依赖。依赖链有可能在目标机编译日语前处理扩展，因此需要 C/C++ 工具链。使用 Ubuntu 系统 Python 3.12 时，安装匹配的开发头文件。
 
 ```sh
-BASE=http://192.168.1.50:8765
-curl -fsS "$BASE/ready"
-curl -fsS "$BASE/v1/models" -H "Authorization: Bearer $STUDIO_API_KEY"
-curl -fsS "$BASE/v1/audio/transcriptions" \
-  -H "Authorization: Bearer $STUDIO_API_KEY" \
-  -F 'file=@sample.wav' -F 'language=zh'
-curl -fsS "$BASE/v1/audio/speech" \
-  -H "Authorization: Bearer $STUDIO_API_KEY" \
-  -H 'Content-Type: application/json' \
-  -d '{"input":"你好，Linux 客户端测试。","response_format":"wav"}' \
-  -o speech.wav
+sudo apt-get update
+sudo apt-get install -y build-essential cmake python3.12-dev libespeak-ng1 ffmpeg curl openssl lsof
 ```
 
-## 3. 可选：Linux 浏览器和网关
+使用带 NVIDIA GPU 的 x86_64 Linux 时，先安装合适的 NVIDIA 驱动及 CTranslate2 所需的 CUDA 12 和 cuBLAS 运行库。使用依赖 cuDNN 的构建时还需安装兼容的 cuDNN 9。确认服务进程能找到动态库。使用普通 CPU 模式不需要这些库。Linux AArch64 的预构建 CTranslate2 wheel 按上游说明为 CPU-only，Jetson CUDA 自行编译不在当前方案内。参见 [faster-whisper GPU 安装](https://github.com/SYSTRAN/faster-whisper#gpu) 和 [CTranslate2 AArch64 说明](https://opennmt.net/CTranslate2/installation.html#nvidia-jetson-aarch64-cuda)。
 
-浏览器可直接打开 Mac 的局域网 URL，使用文件识别和语音合成。需要在 Linux 桌面使用麦克风且已可 SSH 登录 Mac 时，可以将服务转发到 Linux 本机。
+## 2. 选择平台和推理设备
 
 ```sh
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 mac-user@192.168.1.50
+cd /path/to/studio
+cp -n config/runtime.env.example config/runtime.env
 ```
 
-保持 SSH 进程运行，在该 Linux 桌面的浏览器打开 `http://127.0.0.1:8765/`，重新登录并允许使用麦克风。若本机端口被占用，可改左侧端口。
+编辑 `config/runtime.env`，将两个默认值改为 Linux CPU：
 
-若已有 Linux 反向代理，后端填写 Mac 的局域网地址和端口，转发原请求 Host 和 WebSocket 升级，并让 Mac 的 `STUDIO_ORIGIN` 与浏览器实际使用的完整来源一致。部署后用代理入口验收登录、上传、WebSocket 和音频播放。通过共享网络传输账号和录音时，使用受信任的 TLS 或 SSH 隧道。
+```sh
+export STUDIO_PLATFORM="${STUDIO_PLATFORM-linux}"
+export STUDIO_GPU_ENABLED="${STUDIO_GPU_ENABLED-0}"
+```
 
-## 4. Linux 原生运行的边界
+- `0` 表示 CPU。无独立显卡、使用 AMD 或 Intel 显卡但不启用加速时使用此值。
+- `1` 表示 NVIDIA CUDA。设置前用 `nvidia-smi` 检查驱动与硬件。没有可用 CUDA 设备时服务拒绝启动。模型初始化和预热失败时服务不会报告就绪。
 
-只有 Linux 服务器且无法提供 Mac 时，当前 `studio` 还不能直接部署完整语音后端。需要实现 Linux CPU 或 GPU 的 ASR/TTS 适配器、适配模型权重、生成 Linux 环境锁并修改启动脚本。完成后重新验证独立接口、实时 PCM、模型预热、音质、端到端延迟和持久化。现有 macOS 基准不可直接用于 Linux 验收。
+Linux 未设置变量时默认 CPU。macOS 自动选择 `mac` 和 `1`。显式设置的平台必须与运行系统一致。安装、下载、启动和重启会读取 `config/runtime.env`。执行独立 Python 验收脚本前，先加载该文件。
 
-## 5. 原生移植时的推理适配器选型
+## 3. 安装、下载模型和启动
 
-以下是针对目标机器的移植方案。当前仓库没有集成这些后端，表中组合需要实现后在目标机验收。
+```sh
+./scripts/setup.sh
+./scripts/download_models.sh
+./scripts/build_web.sh
+./scripts/start.sh
+./scripts/status.sh
+```
 
-| 硬件 | ASR 推荐 | TTS 与 VAD 推荐 |
-|---|---|---|
-| NVIDIA GPU | faster-whisper / CTranslate2 CUDA，先测 `large-v3-turbo`，再按需要对比量化配置。 | Kokoro ONNX 和 Silero ONNX 先用 CPU，实测 TTS 成为瓶颈后再评估 GPU。 |
-| CPU | faster-whisper CPU INT8，先测 `large-v3-turbo`，延迟过高时对照多语言 `small`。 | Kokoro ONNX 和 Silero ONNX 使用 CPU。 |
-| AMD 或 Intel GPU | whisper.cpp，先按目标显卡和驱动验收 Vulkan。Linux 上的 AMD 可另评估 ROCm，Intel 可另评估 OpenVINO。 | Kokoro ONNX 和 Silero ONNX 使用 CPU 作为基线。 |
+安装按 `uv.lock` 和 npm 锁文件重建依赖。首次下载需要连接模型源。Whisper 使用固定 revision 的 CTranslate2 权重，CPU 和 CUDA 共用下载文件。Kokoro 使用固定发布版本的 ONNX 权重和音色包，并校验 SHA-256。Silero 权重同样校验 SHA-256。Linux 下载脚本会使用本机 Kokoro 生成一条中文验收录音。macOS 的 MLX 权重保留在自己的目录中。
 
-参考 [faster-whisper](https://github.com/SYSTRAN/faster-whisper)、[whisper.cpp](https://github.com/ggml-org/whisper.cpp) 和 [Kokoro ONNX](https://github.com/thewh1teagle/kokoro-onnx)。
+默认打开 `http://<Linux 局域网 IP>:8765/`。首次启动时使用该机器 `run/setup-token` 中的令牌初始化管理员。有数据备份时，恢复旧账号后可直接登录。服务管理使用 `./scripts/stop.sh` 和 `./scripts/restart.sh`。
 
-### 权重与语言资源
+若只需要语音识别、合成和转录，可在启动前执行 `export LLM_BASE_URL=''`。需要实时语音回复时，通过 `LLM_BASE_URL`、`LLM_MODEL` 和可选的 `LLM_API_KEY` 配置已有的 OpenAI 兼容服务。 可将这些导出项保存在由 Git 忽略的 `config/llm.local.env`，并将文件权限设为 `600`。启动脚本会在载入公共默认配置前读取该文件。 对支持 `chat_template_kwargs.enable_thinking` 的端点，可选设 `LLM_DISABLE_THINKING=1`，以便实时语音优先生成可播报的正文。若使用本机 Ollama，可按需执行 `./scripts/download_ollama_model.sh`。 如果用 `systemd-run` 手动启动便携版 Ollama，需要显式传入 Ollama 可写的 `HOME`，并可用 `OLLAMA_MODELS` 指定模型目录。Studio Voice 与 Ollama 同机时，Ollama 可只监听 `127.0.0.1:11434`。
 
-faster-whisper 使用 CTranslate2 格式的 Whisper 权重，whisper.cpp 使用对应的 GGML 权重，Kokoro ONNX 使用匹配版本的 ONNX 权重、音色文件和文本前处理资源。分别固定下载来源、版本以及校验值。现有 Mac 的 MLX 权重应保留给 Mac 后端。
+## 4. 从 Mac 迁移数据
 
-中文优先可先测 Kokoro ONNX `v1.1-zh`，该发布版本覆盖中英。日语需选取支持日语的模型与音色组合，并逐项确认其文本前处理和离线运行。 [Kokoro ONNX 模型发布页](https://github.com/thewh1teagle/kokoro-onnx/releases)
+源机执行 `./scripts/backup.sh`，把归档复制到新机。完成目标机 `setup.sh` 后，从项目根目录恢复到尚不存在的目录：
 
-### Studio Voice 迁移与验收
+```sh
+.venv/bin/python scripts/restore.py /path/to/studio-backup.tar.gz "$PWD/data-restored"
+export STUDIO_DATA="$PWD/data-restored"
+```
 
-1. 在 `src/studio_voice/engines.py` 的边界增加可按平台和设备选择的 ASR/TTS 后端。让文件识别和 WebSocket 的实时转录共用同一 ASR 适配器，处理实时路径对 MLX 的直接调用。
-2. 保留 FastAPI、Vue、SQLite、Silero VAD 和 Ollama 接入。适配器应支持模型常驻和预热，维持上传识别接口、实时 PCM 帧和历史记录语义。
-3. 为目标平台整理依赖、环境锁和启动脚本。模型与语言资源下载完成后，验证断网识别、合成和本地实时转录。LLM 部署在远端时，单独验证 LLM 不可用对独立语音接口的影响。
-4. 使用同组中文、英语、日语和混读音频比较结果。分别测模型加载、首段音频、端到端延迟、峰值内存和并发下的错误率。重点核对中文专名、日语音色和离线文本前处理。正式验收采用目标机器的数据。
+启动、重启和备份都应沿用该目录。使用原密码重新登录，验证历史文字、音频、API 密钥和回复音色。已经安装的同名音色可直接使用。迁移机器无需复制 `.venv/`、`web/dist/`、`run/` 或 macOS 的 MLX 权重。
 
-若目标是带 NVIDIA 显卡的 Linux 服务器，优先落地 faster-whisper CUDA，Kokoro 和 Silero 先走 CPU。
+## 5. 在目标机验收
+
+```sh
+curl -fsS http://127.0.0.1:8765/ready
+. ./config/runtime.env
+export PYTHONPATH="$PWD/src" HF_HUB_OFFLINE=1
+.venv/bin/python scripts/smoke_models.py
+.venv/bin/python scripts/verify_api.py
+```
+
+先确认「概览」中显示的设备与配置一致，再验证文件识别、合成试听、回复声音和 WebSocket。若使用 CUDA，须在目标机器执行本段的实际识别测试，覆盖权重加载和 CUDA 卷积依赖。服务端基准可运行 `.venv/bin/python scripts/benchmark.py`，以目标机器数据评估实时延迟。
+
+局域网普通 HTTP 可使用文件调试。远程麦克风请按 [HTTP 与 HTTPS 配置](Studio-Voice-HTTP-HTTPS.md) 使用浏览器信任的 HTTPS 或 SSH 本地转发。第三方调用示例见 [API 对接文档](Studio-Voice-Third-Party-API.md)。

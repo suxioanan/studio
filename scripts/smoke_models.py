@@ -1,4 +1,8 @@
+import argparse
 import os
+import subprocess
+import tempfile
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -6,51 +10,55 @@ os.environ.setdefault("HF_HOME", str(ROOT / "cache/huggingface"))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import numpy as np
-import onnxruntime as ort
-from mlx_audio.stt.utils import load as load_asr
-from mlx_audio.tts.utils import load as load_tts
+
+from studio_voice.backends import OUTPUT_RATE, LinuxSpeech
+from studio_voice.engines import Engines
+from studio_voice.sample import read_smoke_sample
+
+SAMPLE = ROOT / "data/samples/zh-smoke.wav"
+TEXT = "你好，欢迎使用语音服务。"
 
 
-def check_vad():
-    session = ort.InferenceSession(
-        str(ROOT / "models/vad/silero-vad.onnx"),
-        providers=["CPUExecutionProvider"],
-    )
-    probability, _ = session.run(
-        None,
-        {
-            "input": np.zeros((1, 576), dtype=np.float32),
-            "state": np.zeros((2, 1, 128), dtype=np.float32),
-            "sr": np.array(16000, dtype=np.int64),
-        },
-    )
-    score = probability.item()
-    if not 0 <= score <= 1:
-        raise RuntimeError(f"Invalid VAD probability: {score}")
-    print(f"Silero CPU: {score:.4f}", flush=True)
+def prepare_sample():
+    if read_smoke_sample(SAMPLE) is not None:
+        return
+    SAMPLE.parent.mkdir(parents=True, exist_ok=True)
+    speech = LinuxSpeech(ROOT / "models")
+    audio = np.concatenate(list(speech.speech(TEXT, "zf_xiaobei", "z", 1.1)))
+    raw = (np.clip(audio, -1, 1) * 32767).astype("<i2")
+    pcm = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-f", "s16le", "-ar", str(OUTPUT_RATE),
+         "-ac", "1", "-i", "pipe:0", "-ar", "16000", "-f", "s16le", "pipe:1"],
+        input=raw.tobytes(), capture_output=True, check=True,
+    ).stdout
+    with tempfile.TemporaryDirectory(dir=SAMPLE.parent) as directory:
+        temporary = Path(directory) / SAMPLE.name
+        with wave.open(str(temporary), "wb") as output:
+            output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            output.writeframes(pcm)
+        temporary.replace(SAMPLE)
 
 
-def check_chinese():
-    tts = load_tts(str(ROOT / "models/tts/kokoro-82m-4bit"))
-    segments = list(tts.generate("你好，欢迎使用语音服务。", voice="zf_xiaobei", lang_code="z"))
-    audio = np.concatenate([np.asarray(segment.audio).reshape(-1) for segment in segments])
-    if not np.isfinite(audio).all() or not np.any(audio):
-        raise RuntimeError("Kokoro returned invalid audio")
-    sample_rate = tts.config.sample_rate
-    print(f"Kokoro: {audio.size / sample_rate:.2f}s at {sample_rate} Hz", flush=True)
-
-    from math import gcd
-    from scipy.signal import resample_poly
-
-    divisor = gcd(16000, sample_rate)
-    waveform = resample_poly(audio, 16000 // divisor, sample_rate // divisor)
-    asr = load_asr(str(ROOT / "models/asr/whisper-large-v3-turbo"))
-    result = asr.generate(waveform, language="zh", temperature=0.0, verbose=False)
-    if not result.text.strip():
-        raise RuntimeError("Whisper returned empty transcription")
-    print(f"Whisper: {result.text}", flush=True)
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prepare-sample", action="store_true")
+    args = parser.parse_args()
+    if args.prepare_sample:
+        prepare_sample()
+        return
+    models = Engines(ROOT / "models")
+    for text, voice, language, recognition_language in (
+        (TEXT, "zf_xiaobei", "z", "zh"),
+        (TEXT, "zm_yunxi", "z", "zh"),
+        ("Welcome to Studio Voice.", "af_heart", "a", "en"),
+        ("こんにちは。", "jf_alpha", "j", "ja"),
+    ):
+        audio = models.synthesize(text, voice, language, 1.1)
+        transcript = models.transcribe(audio, recognition_language, 0)
+        assert transcript.strip(), (voice, transcript)
+        print(f"{models.device} / {voice}: {len(audio)} bytes, {transcript}", flush=True)
+    assert models.detect(SAMPLE.read_bytes()), "Silero did not detect speech"
 
 
 if __name__ == "__main__":
-    check_vad()
-    check_chinese()
+    main()

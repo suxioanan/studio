@@ -6,7 +6,10 @@ import time
 import wave
 from pathlib import Path
 
+import numpy as np
 from fastapi.testclient import TestClient
+
+from studio_voice.engines import Engines
 
 from studio_voice.main import app
 
@@ -27,6 +30,10 @@ def verify(client):
     client.post("/api/auth/login", headers=ORIGIN, json={"password": password}).raise_for_status()
     with wave.open(str(ROOT / "data/samples/zh-smoke.wav")) as audio:
         pcm = audio.readframes(audio.getnframes())
+    clip = client.post("/v1/audio/speech", headers=ORIGIN,
+                       json={"input": "等一下我想问一下今天星期几", "voice": "zf_xiaobei"})
+    clip.raise_for_status()
+    cue = (np.clip(Engines.decode(clip.content), -1, 1) * 32767).astype("<i2").tobytes()
     with client.websocket_connect("/v1/realtime", headers=ORIGIN) as socket:
         assert socket.receive_json()["llm"], "No LLM configured"
         rounds = []
@@ -53,6 +60,8 @@ def verify(client):
                 if event["type"] == "metrics.turn":
                     timing = event["timings_ms"]
                 if event["type"] == "reply.done":
+                    socket.send_json({"type": "playback", "active": False, "turn": event["turn"]})
+                    time.sleep(0.55)
                     break
             assert transcript and reply and first_audio and timing, (transcript, reply, timing)
             marks = ("asr_queued", "asr_start", "asr_text", "llm_request", "llm_first_text",
@@ -73,8 +82,9 @@ def verify(client):
             if json.loads(packet["text"])["type"] == "error":
                 raise AssertionError(packet)
         interruption_start = time.monotonic()
-        for offset in range(0, min(len(pcm), 24000), 1024):
-            socket.send_bytes(pcm[offset:offset + 1024].ljust(1024, b"\0"))
+        for offset in range(0, len(cue), 1024):
+            socket.send_bytes(cue[offset:offset + 1024].ljust(1024, b"\0"))
+        socket.send_json({"type": "commit"})
         while True:
             packet = socket.receive()
             if "text" in packet:

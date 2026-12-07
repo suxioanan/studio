@@ -1,10 +1,13 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import re
+import sqlite3
 import time
 import wave
+from collections import deque
 
 import numpy as np
 from fastapi import HTTPException, WebSocket
@@ -12,6 +15,11 @@ from fastapi import HTTPException, WebSocket
 FRAME_BYTES = 1024
 SAMPLE_RATE = 16000
 MAX_FRAMES = 375
+BARGE_IN_FRAMES = 10  # 320 ms of qualifying speech.
+BARGE_IN_WINDOW = 13
+BARGE_IN_SCORE = 0.70
+BARGE_IN_RMS = 0.032
+logger = logging.getLogger(__name__)
 
 
 def llm_config():
@@ -26,6 +34,32 @@ def wav_input(raw):
     return buffer.getvalue()
 
 
+class ReplyPlayback:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.sending = False
+        self.client_playing = False
+        self.audio_ends_at = 0.0
+
+    def sent_audio(self, pcm):
+        self.sending = True
+        # PCM is 24 kHz signed 16-bit mono.
+        self.audio_ends_at = max(self.audio_ends_at, time.monotonic()) + len(pcm) / 48000
+
+    def finish(self):
+        self.sending = False
+
+    def report(self, active):
+        self.client_playing = active
+        if not active and not self.sending:
+            self.audio_ends_at = min(self.audio_ends_at, time.monotonic())
+
+    def protected(self):
+        return self.sending or self.client_playing or time.monotonic() < self.audio_ends_at + 0.45
+
+
 class Segmenter:
     def __init__(self, engine):
         self.engine = engine
@@ -35,21 +69,34 @@ class Segmenter:
         self.active = []
         self.silence = self.voiced = 0
         self.last_voiced_at = None
+        self.guarded = False
+        self.barge_in_votes = deque(maxlen=BARGE_IN_WINDOW)
 
-    def feed(self, raw):
+    def feed(self, raw, guarded=False):
         frame = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
         score, self.state = self.engine.run(None, {
             "input": np.concatenate((self.context, frame))[None, :],
             "state": self.state, "sr": np.array(SAMPLE_RATE, np.int64),
         })
         self.context = frame[-64:]
-        voiced = score.item() >= 0.5
+        probability = score.item()
+        voiced = probability >= 0.5
         if voiced:
             self.last_voiced_at = time.perf_counter()
         if not self.active:
-            self.preroll = (self.preroll + [raw])[-8:]
-            self.voiced = self.voiced + 1 if voiced else 0
-            if self.voiced >= 5:
+            if guarded != self.guarded:
+                self.guarded = guarded
+                self.voiced = 0
+                self.barge_in_votes.clear()
+            self.preroll = (self.preroll + [raw])[-(BARGE_IN_WINDOW + 3 if guarded else 8):]
+            if guarded:
+                audible = probability >= BARGE_IN_SCORE and np.sqrt(np.mean(frame * frame)) >= BARGE_IN_RMS
+                self.barge_in_votes.append(bool(audible))
+                started = audible and sum(self.barge_in_votes) >= BARGE_IN_FRAMES
+            else:
+                self.voiced = self.voiced + 1 if voiced else 0
+                started = self.voiced >= 5
+            if started:
                 self.active, self.preroll = self.preroll, []
                 return "start", None
             return None, None
@@ -64,8 +111,21 @@ class Segmenter:
     def flush(self):
         raw = b"".join(self.active)
         self.active.clear()
+        self.barge_in_votes.clear()
         self.silence = self.voiced = 0
         return raw
+
+
+INTERRUPTION_CUE = re.compile(
+    r"^(?:请先|麻烦先|请|麻烦)?(?:等一下|等一等|稍等一下|先停一下|停一下|暂停一下|"
+    r"(?:我)?打断一下|我想插一句|我想问一下|studio\s*voice|"
+    r"(?:等下|稍等|先停|暂停|我想问)(?=$|[\s，。！？、；：,.!?;:]|我|你|帮|先))",
+    re.IGNORECASE,
+)
+
+
+def is_interruption(text):
+    return bool(INTERRUPTION_CUE.match(text.lstrip(" \t\r\n，。！？、；：,.!?;:「“")))
 
 
 SENTENCE_END = re.compile(r"[。！？；!?\n]|\.(?=\s)")
@@ -103,9 +163,12 @@ def phrase_boundary(text, first):
     return None
 
 
-async def reply_phrases(client, model, messages, mark):
+async def reply_phrases(client, model, messages, mark, *, disable_thinking=False):
     mark("llm_request")
-    stream = await client.chat.completions.create(model=model, messages=messages, stream=True, max_tokens=512)
+    options = {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}} if disable_thinking else {}
+    stream = await client.chat.completions.create(
+        model=model, messages=messages, stream=True, max_tokens=512, **options,
+    )
     pending = ""
     first = True
     async with stream:
@@ -119,11 +182,13 @@ async def reply_phrases(client, model, messages, mark):
             while boundary := phrase_boundary(pending, first):
                 phrase, pending = pending[:boundary], pending[boundary:]
                 if phrase.strip():
-                    mark("first_phrase")
+                    if any(char.isalnum() for char in phrase):
+                        mark("first_phrase")
+                        first = False
                     yield phrase
-                    first = False
     if pending.strip():
-        mark("first_phrase")
+        if any(char.isalnum() for char in pending):
+            mark("first_phrase")
         yield pending
 
 
@@ -151,7 +216,11 @@ async def realtime(socket: WebSocket, *, dialog: bool):
     messages = []
     config = llm_config()
     llm_enabled = bool(dialog and config["base_url"] and config["model"])
+    disable_thinking = os.getenv("LLM_DISABLE_THINKING") == "1"
     generation = 0
+    playback = ReplyPlayback()
+    candidate_utterance = False
+    confirmation = None
     task = None
     partial = None
     send_lock = asyncio.Lock()
@@ -160,23 +229,27 @@ async def realtime(socket: WebSocket, *, dialog: bool):
         async with send_lock:
             await socket.send_json({"type": event, **fields})
 
-    async def recognize(raw, final, mark):
+    async def recognize(raw, final, mark, *, persist=True):
         if final:
             wav = wav_input(raw)
             def transcribe(engines):
                 mark("asr_start")
                 text = engines.transcribe(wav, "zh", 0)
                 mark("asr_text")
-                store(socket).save(owner, "asr", text, wav)
+                if persist:
+                    store(socket).save(owner, "asr", text, wav)
                 return text
             mark("asr_queued")
-            return await infer(socket, "asr", transcribe)
+            return await infer(socket, "asr", transcribe, confirmation=not persist)
         samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
-        return await infer(socket, "asr", lambda engines: engines.asr.generate(
-            samples, language="zh", temperature=0, verbose=False).text)
+        return await infer(socket, "asr", lambda engines: engines.transcribe_samples(samples, "zh", 0))
 
-    async def process(raw, turn, final, endpoint=None, last_voice=None, endpoint_type=None):
-        timings = {}
+    async def process(raw, turn, final, endpoint=None, last_voice=None, endpoint_type=None,
+                      *, confirmed_text=None, timings=None):
+        timings = {} if timings is None else timings
+        stage = "asr"
+        audio_chunks = 0
+        audio_bytes = 0
 
         def mark(name):
             timings.setdefault(name, time.perf_counter())
@@ -189,9 +262,13 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                 await emit("metrics.turn", turn=turn, endpoint=endpoint_type, timings_ms=measures)
 
         try:
-            text = await recognize(raw, final, mark)
+            text = confirmed_text if confirmed_text is not None else await recognize(raw, final, mark)
             if turn != generation:
                 return
+            if confirmed_text is not None:
+                await asyncio.to_thread(store(socket).save, owner, "asr", text, wav_input(raw))
+                if turn != generation:
+                    return
             await emit("transcript.final" if final else "transcript.partial", text=text, turn=turn)
             if not (final and llm_enabled and text.strip()):
                 if final:
@@ -205,16 +282,21 @@ async def realtime(socket: WebSocket, *, dialog: bool):
             conversation = [*messages[-18:], {"role": "user", "content": text}]
             reply = []
             phrases = asyncio.Queue(maxsize=3)
+            first_pcm_reported = False
+            stage = "llm"
             async with AsyncOpenAI(base_url=config["base_url"], api_key=config["api_key"] or "local",
                                    timeout=30, max_retries=0) as client:
                 async def read_reply():
-                    async for phrase in reply_phrases(client, config["model"], conversation, mark):
+                    async for phrase in reply_phrases(
+                        client, config["model"], conversation, mark, disable_thinking=disable_thinking,
+                    ):
                         await phrases.put(phrase)
                     await phrases.put(None)
 
                 reader = asyncio.create_task(read_reply())
                 try:
                     while True:
+                        stage = "llm"
                         take = asyncio.create_task(phrases.get())
                         try:
                             done, _ = await asyncio.wait((take, reader), return_when=asyncio.FIRST_COMPLETED)
@@ -228,47 +310,107 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                             break
                         reply.append(phrase)
                         await emit("reply.delta", text=phrase, turn=turn, voice=voice)
+                        if not any(char.isalnum() for char in phrase):
+                            continue
 
                         def synth(engines):
                             mark("tts_start")
                             audio = engines.synthesize(phrase.strip(), voice, "z", 1.1)
                             mark("tts_audio")
-                            store(socket).save(owner, "tts", phrase, audio)
                             return audio
 
+                        stage = "tts"
                         mark("tts_queued")
                         audio = await infer(socket, "tts", synth)
                         async with send_lock:
                             if turn != generation:
                                 return
-                            await socket.send_bytes(audio[44:])
+                            pcm = audio[44:]
+                            playback.sent_audio(pcm)
+                            await socket.send_bytes(pcm)
+                            audio_chunks += 1
+                            audio_bytes += len(pcm)
                             mark("pcm_sent")
-                        if len(reply) == 1:
+                        if not first_pcm_reported:
+                            first_pcm_reported = True
                             await publish_timings()
+                        try:
+                            await asyncio.to_thread(store(socket).save, owner, "tts", phrase, audio)
+                        except (OSError, sqlite3.Error) as error:
+                            logger.warning("Realtime turn=%s audio history save failed: %s",
+                                           turn, type(error).__name__)
                 finally:
                     if not reader.done():
                         reader.cancel()
                     await asyncio.gather(reader, return_exceptions=True)
+            if turn == generation and not first_pcm_reported:
+                await emit("error", message="模型未生成可播报的回复")
+                return
             if turn == generation:
+                playback.finish()
                 messages[:] = [*conversation, {"role": "assistant", "content": "".join(reply)}]
-                await emit("reply.done", turn=turn)
+                await emit("reply.done", turn=turn, audio_chunks=audio_chunks,
+                           audio_ms=round(audio_bytes / 48, 1))
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
             if turn == generation:
-                await emit("error", message="实时处理失败，请检查模型状态或 LLM 配置")
+                logger.warning("Realtime turn=%s stage=%s error=%s status=%s", turn, stage,
+                               type(error).__name__, getattr(error, "status_code", None))
+                message = ("后续语音合成失败，已收到的音频会继续播放"
+                           if stage == "tts" and audio_chunks else "实时处理失败，请检查模型状态或 LLM 配置")
+                await emit("error", message=message, stage=stage, turn=turn)
+        finally:
+            if final and turn == generation:
+                playback.finish()
 
     async def interrupt():
         nonlocal generation
         generation += 1
+        turn = generation
+        playback.reset()
         for pending in (task, partial):
             if pending and not pending.done():
                 pending.cancel()
-        await emit("speech.start", turn=generation)
+        await emit("speech.start", turn=turn)
+        return turn
+
+    async def confirm_interruption(raw, turn, endpoint, last_voice, endpoint_type):
+        nonlocal task
+        timings = {}
+        try:
+            text = await recognize(raw, True, lambda name: timings.setdefault(name, time.perf_counter()),
+                                   persist=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.info("Barge-in confirmation skipped: %s", type(error).__name__)
+            return
+        if turn != generation or not is_interruption(text):
+            return
+        new_turn = await interrupt()
+        if new_turn == generation:
+            task = asyncio.create_task(process(raw, new_turn, True, endpoint, last_voice, endpoint_type,
+                                               confirmed_text=text, timings=timings))
+
+    def finish_utterance(raw, endpoint_type):
+        nonlocal task, confirmation, candidate_utterance
+        if partial:
+            partial.cancel()
+        endpoint = time.perf_counter()
+        last_voice = segmenter.last_voiced_at
+        if candidate_utterance:
+            candidate_utterance = False
+            if not confirmation or confirmation.done():
+                confirmation = asyncio.create_task(confirm_interruption(
+                    raw, generation, endpoint, last_voice, endpoint_type))
+        else:
+            task = asyncio.create_task(process(raw, generation, True, endpoint, last_voice, endpoint_type))
 
     try:
         await socket.accept()
-        await emit("ready", input_rate=SAMPLE_RATE, output_rate=24000, frame_bytes=FRAME_BYTES, llm=llm_enabled)
+        await emit("ready", input_rate=SAMPLE_RATE, output_rate=24000, frame_bytes=FRAME_BYTES,
+                   llm=llm_enabled, playback_guard=dialog)
         while True:
             packet = await asyncio.wait_for(socket.receive(), timeout=120)
             if packet["type"] == "websocket.disconnect":
@@ -278,16 +420,18 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                 if len(raw) != FRAME_BYTES:
                     await socket.close(code=1003)
                     break
-                event, audio = await asyncio.to_thread(segmenter.feed, raw)
+                protected = playback.protected()
+                event, audio = await asyncio.to_thread(segmenter.feed, raw, protected)
                 if event == "start":
-                    await interrupt()
-                elif event == "partial" and (not partial or partial.done()):
+                    candidate_utterance = protected or playback.protected()
+                    if not candidate_utterance:
+                        if confirmation and not confirmation.done():
+                            confirmation.cancel()
+                        await interrupt()
+                elif event == "partial" and not candidate_utterance and (not partial or partial.done()):
                     partial = asyncio.create_task(process(audio, generation, False))
                 elif event == "end":
-                    if partial:
-                        partial.cancel()
-                    task = asyncio.create_task(process(
-                        audio, generation, True, time.perf_counter(), segmenter.last_voiced_at, "vad"))
+                    finish_utterance(audio, "vad")
             else:
                 try:
                     command = json.loads(packet.get("text") or "{}")
@@ -295,17 +439,18 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                     command = {}
                 if isinstance(command, dict) and command.get("type") == "commit":
                     if audio := segmenter.flush():
-                        if partial:
-                            partial.cancel()
-                        task = asyncio.create_task(process(
-                            audio, generation, True, time.perf_counter(), segmenter.last_voiced_at, "commit"))
+                        finish_utterance(audio, "commit")
+                elif (dialog and isinstance(command, dict) and command.get("type") == "playback"
+                      and isinstance(command.get("active"), bool)):
+                    if "turn" not in command or command["turn"] == generation:
+                        playback.report(command["active"])
                 else:
                     await emit("error", message="未知实时指令")
     except TimeoutError:
         await socket.close(code=1000)
     finally:
         state.realtime_connections -= 1
-        for pending in (task, partial):
+        for pending in (task, partial, confirmation):
             if pending:
                 pending.cancel()
-        await asyncio.gather(*(pending for pending in (task, partial) if pending), return_exceptions=True)
+        await asyncio.gather(*(pending for pending in (task, partial, confirmation) if pending), return_exceptions=True)

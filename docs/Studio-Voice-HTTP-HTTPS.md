@@ -124,3 +124,35 @@ curl -fsS --cacert cache/caddy-data/caddy/pki/authorities/local/root.crt \
 证书告警时，优先检查客户端是否信任正确的 CA，访问 IP 是否与证书相符。登录出现 `403` 或 WebSocket 握手失败时，核对 `STUDIO_ORIGIN` 与实际进入的地址。连接超时时先检查 `8443` 的监听和防火墙。验收 TLS 时不要用 `curl -k` 跳过校验。
 
 回退时，前台 Caddy 用 Ctrl-C 停止，再按第 2 节取消 `STUDIO_ORIGIN` 并重启 HTTP 入口。回退到 HTTP 后需要重新登录，其他局域网设备可继续上传文件，麦克风可改用本机地址或 SSH 转发。
+
+## 6. 并行保留 HTTP 和 HTTPS
+
+使用项目自带脚本时，一个 Studio Voice 进程同时服务两种入口。HTTP 使用 8765；Caddy 在 8443 提供 HTTPS/WSS，并转发到同一个后端。
+
+在证书签发机上执行：
+
+```sh
+./scripts/generate_certs.sh mac DNS:localhost IP:127.0.0.1 IP:192.168.0.190
+./scripts/generate_certs.sh linux IP:192.168.0.98
+```
+
+按实际地址替换 IP。脚本保留项目的 CA 并拒绝覆盖同名证书。续签时可用新名称签发，再修改配置引用。把对应服务器证书、对应服务器私钥和 `certs/ca.crt` 传到目标服务器。**`certs/ca.key` 只留在签发机**，客户端只需要公开的 `ca.crt`。整个 `certs/` 目录由 Git 忽略。
+
+将 `config/https.env.example` 复制为 `config/https.env`，填写本机证书路径、HTTPS 监听地址和检验地址。若 8443 已被其他服务占用，可选一个空闲端口。Linux 服务器也可以只绑定专用局域网 IP，继续保留同端口的本机监听服务。Caddy 可以通过系统包安装，或把已校验的可执行文件放到 `cache/tools/caddy`。
+
+双入口模式不需要固定单一 `STUDIO_ORIGIN`，后端根据请求实际的协议和 Host 校验来源。保留 HTTP 监听，启动后端，再启动 HTTPS：
+
+```sh
+unset STUDIO_ORIGIN
+./scripts/start.sh
+./scripts/https.sh start
+./scripts/status.sh
+./scripts/https.sh status
+```
+
+停止 HTTPS 可执行 `./scripts/https.sh stop`，HTTP 仍由原服务脚本管理。HTTPS 和 HTTP 使用各自的浏览器登录 Cookie。需要使用远程麦克风时，将 `certs/ca.crt` 加入设备的受信任根证书，打开实际的 HTTPS 地址重新登录，再点击「开始麦克风」并授权。链路可用以下命令验收：
+
+```sh
+curl -fsS http://192.168.0.98:8765/ready
+curl -fsS --cacert certs/ca.crt https://192.168.0.98:8443/ready
+```

@@ -1,10 +1,10 @@
 # Studio Voice Windows 部署与接入
 
-当前版本的 Whisper 及 Kokoro 推理使用 MLX/Metal。Windows，包括 WSL 环境，没有当前项目所需的 Apple Metal 后端。可落地的部署方式是让 Apple Silicon Mac 运行完整 Studio Voice，Windows 作为浏览器、API 客户端，或通过 SSH 安全接入。
+现有语音后端面向 macOS 和 Linux。Windows 原生 Python 环境仍需独立适配。Windows 可作为浏览器或 API 客户端，接入 Apple Silicon Mac 或 Linux 上运行的 Studio Voice，也可以通过 SSH 转发。
 
 ## 1. 部署模型服务
 
-把 `studio` 源码、锁文件、脚本和模型部署到 Apple Silicon Mac。需要迁移账号、设置和录音时，用旧机的备份脚本生成归档，再在目标 Mac 恢复到新目录。按 [macOS 部署与迁移](Studio-Voice-Deploy-macOS.md) 完成初始化，确认模型就绪。
+把 `studio` 源码、锁文件、脚本和模型部署到 Apple Silicon Mac。需要迁移账号、设置和录音时，用旧机的备份脚本生成归档，再在目标 Mac 恢复到新目录。按 [macOS 部署与迁移](Studio-Voice-Deploy-macOS.md) 完成初始化，确认模型就绪。也可以用 [Linux 原生部署](Studio-Voice-Deploy-Linux.md) 搭建语音后端，此时把后文的示例地址与 SSH 用户替换为 Linux 服务器的实际值。
 
 如果 Windows 上已有 OpenAI 兼容 LLM 服务，也可以让 Mac 上的 Studio Voice 指向它。设置 Mac 启动环境中的 `LLM_BASE_URL`、`LLM_MODEL`，按需设置 `LLM_API_KEY`。该服务必须通过计划中的私网路径从 Mac 可达。Windows 上的 `127.0.0.1` 只代表 Windows 自己。
 

@@ -2,10 +2,21 @@
 set -eu
 cd "$(dirname "$0")/.."
 umask 077
-test "$(uname -m)" = arm64
+if [ -f config/runtime.env ]; then
+    . ./config/runtime.env
+fi
+case "$(uname -s)" in
+    Darwin|Linux) ;;
+    *) echo "Studio Voice 支持 macOS 和 Linux" >&2; exit 1 ;;
+esac
 mkdir -p cache/uv cache/npm data/samples
 UV_CACHE_DIR="$PWD/cache/uv" uv sync --locked --python 3.12
-if [ ! -s data/samples/zh-smoke.wav ]; then
+PYTHONPATH="$PWD/src" .venv/bin/python -m studio_voice.runtime
+if [ "$(uname -s)" = Darwin ] && ! PYTHONPATH="$PWD/src" .venv/bin/python -c '
+from pathlib import Path
+from studio_voice.sample import read_smoke_sample
+raise SystemExit(read_smoke_sample(Path("data/samples/zh-smoke.wav")) is None)
+'; then
     sample_dir=$(mktemp -d "$PWD/data/samples/.smoke.XXXXXX")
     trap 'rm -rf "$sample_dir"' EXIT HUP INT TERM
     say -v Tingting -o "$sample_dir/input.aiff" '你好，欢迎使用语音服务。'

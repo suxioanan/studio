@@ -19,22 +19,29 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr
 
+from .backends import installed_voices
+from .runtime import Runtime
+from .sample import read_smoke_sample
 from .engines import ASR, TTS, Engines
 from .store import DEFAULT_REPLY_VOICE, Store, digest
 from .realtime import llm_config, realtime
 
 ROOT = Path(__file__).resolve().parents[2]
 COOKIE = "studio_session"
+HTTPS_COOKIE = "__Host-studio_session"
 MAX_UPLOAD = 100 * 1024 * 1024
 passwords = PasswordHasher()
 logger = logging.getLogger(__name__)
 
 
+def session_cookie(connection):
+    return HTTPS_COOKIE if connection.url.scheme in {"https", "wss"} else COOKIE
+
+
 def warm_engines(engines):
-    engines.synthesize("你好。", "zf_xiaobei", "z", 1.1)
-    fixture = ROOT / "data/samples/zh-smoke.wav"
-    if fixture.is_file():
-        engines.transcribe(fixture.read_bytes(), "zh", 0)
+    audio = engines.synthesize("你好。", "zf_xiaobei", "z", 1.1)
+    fixture = read_smoke_sample(ROOT / "data/samples/zh-smoke.wav")
+    engines.transcribe(fixture or audio, "zh", 0)
 
 
 def load_engines():
@@ -46,11 +53,16 @@ def load_engines():
 @asynccontextmanager
 async def lifespan(app):
     os.umask(0o077)
+    app.state.runtime = Runtime.detect()
+    app.state.runtime.check_cuda()
     store = Store(Path(os.environ.get("STUDIO_DATA", ROOT / "data")).resolve())
     app.state.store = store
     app.state.pending = 0
     app.state.pending_lock = Lock()
     app.state.pool = ThreadPoolExecutor(max_workers=1)
+    app.state.confirmation_pool = (
+        ThreadPoolExecutor(max_workers=1) if app.state.runtime.platform == "linux" else None
+    )
     app.state.engines = None
     app.state.model_transition = True
     loop = asyncio.get_running_loop()
@@ -80,6 +92,8 @@ async def lifespan(app):
         await asyncio.gather(cleanup_task, return_exceptions=True)
         await task
         app.state.pool.shutdown()
+        if app.state.confirmation_pool:
+            app.state.confirmation_pool.shutdown()
 
 
 app = FastAPI(title="Studio Voice", version="1.1.0", lifespan=lifespan, docs_url=None, openapi_url=None)
@@ -123,7 +137,7 @@ async def protect(request, call_next):
         if int(size) > maximum:
             return JSONResponse({"error": {"message": "请求体过大"}}, 413)
     if request.method not in {"GET", "HEAD", "OPTIONS"} and (
-        request.cookies.get(COOKIE) or request.url.path.startswith("/api/auth/")
+        request.cookies.get(session_cookie(request)) or request.url.path.startswith("/api/auth/")
     ):
         origin = request.headers.get("origin")
         expected = os.environ.get("STUDIO_ORIGIN", f"{request.url.scheme}://{request.headers.get('host')}")
@@ -137,7 +151,7 @@ def store(request):
 
 
 def admin(request: Request):
-    token = request.cookies.get(COOKIE)
+    token = request.cookies.get(session_cookie(request))
     if token:
         with store(request).connect() as db:
             if db.execute("SELECT 1 FROM sessions WHERE hash=? AND expires>?", (digest(token), time.time())).fetchone():
@@ -201,16 +215,18 @@ def login(request: Request, payload: Credentials, response: Response):
         token = secrets.token_urlsafe(32)
         db.execute("DELETE FROM sessions WHERE expires<=?", (time.time(),))
         db.execute("INSERT INTO sessions VALUES (?,?)", (digest(token), time.time() + 28800))
-    response.set_cookie(COOKIE, token, max_age=28800, httponly=True, samesite="strict",
-                        secure=os.environ.get("STUDIO_ORIGIN", "").startswith("https://"))
+    cookie = session_cookie(request)
+    response.set_cookie(cookie, token, max_age=28800, httponly=True, samesite="strict",
+                        secure=cookie == HTTPS_COOKIE)
     return {"authenticated": True}
 
 
 @app.post("/api/auth/logout", dependencies=[Depends(admin)])
 def logout(request: Request, response: Response):
     with store(request).connect() as db:
-        db.execute("DELETE FROM sessions WHERE hash=?", (digest(request.cookies[COOKIE]),))
-    response.delete_cookie(COOKIE)
+        db.execute("DELETE FROM sessions WHERE hash=?", (digest(request.cookies[session_cookie(request)]),))
+    cookie = session_cookie(request)
+    response.delete_cookie(cookie, secure=cookie == HTTPS_COOKIE, httponly=True, samesite="strict")
     return {"authenticated": False}
 
 
@@ -250,7 +266,7 @@ async def upload(file):
     return raw
 
 
-async def infer(request, kind, operation):
+async def infer(request, kind, operation, *, confirmation=False):
     ready(request)
     state = request.app.state
     with state.pending_lock:
@@ -274,7 +290,8 @@ async def infer(request, kind, operation):
                 with state.pending_lock:
                     state.pending -= 1
 
-    future = asyncio.get_running_loop().run_in_executor(state.pool, run)
+    pool = state.confirmation_pool if confirmation and state.confirmation_pool else state.pool
+    future = asyncio.get_running_loop().run_in_executor(pool, run)
     def release(completed):
         if not completed.cancelled():
             completed.exception()
@@ -521,7 +538,7 @@ def delete_history(request: Request, identifier: str, owner: str = Depends(actor
 def status(request: Request):
     state = request.app.state
     return {"ready": state.engines is not None and not state.model_transition,
-            "loading": state.model_transition, "pending": state.pending, "realtime_connections": getattr(state, "realtime_connections", 0), "device": "Metal GPU",
+            "loading": state.model_transition, "pending": state.pending, "realtime_connections": getattr(state, "realtime_connections", 0), "device": state.runtime.device,
             "models": [ASR, TTS, "silero-vad"] if state.engines else []}
 
 
@@ -604,8 +621,8 @@ class ReplyVoice(BaseModel):
 
 
 def chinese_voices():
-    directory = ROOT / "models/tts/kokoro-82m-4bit/voices"
-    return sorted(voice.stem for voice in directory.glob("z[fm]_*.safetensors"))
+    return [voice for voice in installed_voices(ROOT / "models", Runtime.detect())
+            if voice.startswith(("zf_", "zm_"))]
 
 
 def validate_reply_voice(voice):

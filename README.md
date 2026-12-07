@@ -20,12 +20,23 @@
 
 | 模型 | 内容与存放位置 | 下载方式 |
 | --- | --- | --- |
-| Whisper Large V3 Turbo FP16 | MLX 权重及 tokenizer，`models/asr/whisper-large-v3-turbo/` | `./scripts/download_models.sh`，固定 Hugging Face revision |
-| Kokoro 82M 4-bit | MLX 权重、配置和音色，`models/tts/kokoro-82m-4bit/` | 同上，固定 Hugging Face revision |
+| Whisper Large V3 Turbo | macOS 使用 MLX 权重，Linux 使用 CTranslate2 权重，分别放在 `models/asr/` 的独立子目录 | `./scripts/download_models.sh`，按平台固定 Hugging Face revision |
+| Kokoro 82M | macOS 使用 MLX 4-bit，Linux 使用 ONNX 权重和音色包，分别放在 `models/tts/` 的独立子目录 | 同上，分别固定 revision 或发布版本与 SHA-256 |
 | Silero VAD | ONNX，`models/vad/silero-vad.onnx` | 同上，从固定版本下载并校验 SHA-256 |
 | Qwen2.5 14B（可选） | Ollama 对话模型，存于 Ollama 管理的模型目录 | Ollama 已安装且运行时，执行 `./scripts/download_ollama_model.sh`。可传模型名。 |
 
-新机器先执行初始化，再下载本地语音模型和构建前端。只使用 ASR/TTS 或接入已有远程 LLM 时，可跳过 Ollama 下载。本项目当前原生语音后端使用 Apple Silicon/Metal，按 [macOS 迁移手册](docs/Studio-Voice-Deploy-macOS.md) 操作。
+新机器先执行初始化，再下载本地语音模型和构建前端。只使用 ASR/TTS 或接入已有远程 LLM 时，可跳过 Ollama 下载。按 [macOS 迁移手册](docs/Studio-Voice-Deploy-macOS.md) 或 [Linux 部署手册](docs/Studio-Voice-Deploy-Linux.md) 操作。
+
+## 平台选择
+
+复制 `config/runtime.env.example` 为 `config/runtime.env`，按目标机器修改两个值。安装、模型下载、启动和重启会自动读取该文件。首次迁移请在目标机从模板生成自己的配置。本地文件由 Git 忽略，模板随项目提交。模板写法允许已导出的同名变量临时覆盖文件值。
+
+| 环境变量 | 可选值 | 默认 |
+| --- | --- | --- |
+| `STUDIO_PLATFORM` | `mac`、`linux` | 从宿主系统识别 |
+| `STUDIO_GPU_ENABLED` | `0` 使用 CPU，`1` 启用 GPU | Mac 为 `1`，Linux 为 `0` |
+
+Apple Silicon 使用 Metal。Linux CPU 和 NVIDIA CUDA 使用独立 ASR 后端，共用 CPU 上的 Kokoro ONNX 和 Silero ONNX。Linux CUDA 不会自动回退到 CPU。详细的运行库要求和验收命令见 Linux 部署手册。
 
 ## 启动与局域网调试
 
