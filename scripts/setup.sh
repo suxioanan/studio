@@ -10,7 +10,11 @@ case "$(uname -s)" in
     *) echo "Studio Voice 支持 macOS 和 Linux" >&2; exit 1 ;;
 esac
 mkdir -p cache/uv cache/npm data/samples
-UV_CACHE_DIR="$PWD/cache/uv" uv sync --locked --python 3.12
+if [ -n "${STUDIO_SPEAKER_MODEL:-}" ]; then
+    UV_CACHE_DIR="$PWD/cache/uv" uv sync --locked --python 3.12 --extra speaker
+else
+    UV_CACHE_DIR="$PWD/cache/uv" uv sync --locked --python 3.12
+fi
 PYTHONPATH="$PWD/src" .venv/bin/python -m studio_voice.runtime
 if [ "$(uname -s)" = Darwin ] && ! PYTHONPATH="$PWD/src" .venv/bin/python -c '
 from pathlib import Path

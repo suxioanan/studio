@@ -15,10 +15,12 @@ from fastapi import HTTPException, WebSocket
 FRAME_BYTES = 1024
 SAMPLE_RATE = 16000
 MAX_FRAMES = 375
+INTEGRATION_KEY_RECHECK_SECONDS = 5
 BARGE_IN_FRAMES = 5  # Allow short spoken commands to reach semantic confirmation.
 BARGE_IN_WINDOW = 10
 BARGE_IN_SCORE = 0.65
 BARGE_IN_RMS = 0.007
+FOCUS_EARLY_FRAMES = 48  # 1.536 s buffered; speaker model still requires enough voiced audio.
 logger = logging.getLogger(__name__)
 
 
@@ -108,6 +110,8 @@ class Segmenter:
         self.silence = 0 if voiced else self.silence + 1
         if self.silence >= 10 or len(self.active) >= MAX_FRAMES:
             return "end", self.flush()
+        if len(self.active) == FOCUS_EARLY_FRAMES:
+            return "focus.peek", b"".join(self.active)
         if len(self.active) % 32 == 0:
             return "partial", b"".join(self.active)
         return None, None
@@ -147,6 +151,21 @@ def is_interruption(text):
         r"^(?:请问|請問|请你|請你|帮我|幫我|告诉我|告訴我|你先听我|你先聽我|听我说|聽我說|我想补充|我想補充|我的意思是)",
         spoken,
     ))
+
+
+_FOCUS_COMPACT = re.compile(r"[\s，。！？、；：,.!?;:「」“”]+")
+_FOCUS_BACKCHANNEL = re.compile(r"(?:嗯|啊|哦|喔|对|對|好的?|是的?|行|明白|知道了|收到|ok|mhm)+", re.I)
+
+
+def focus_intent(text):
+    compact = _FOCUS_COMPACT.sub("", text)
+    if not compact or _FOCUS_BACKCHANNEL.fullmatch(compact):
+        return "acknowledgement"
+    if is_stop_command(text):
+        return "stop"
+    if is_interruption(text) or sum(char.isalnum() for char in compact) >= 6:
+        return "content"
+    return "unclear"
 
 
 SENTENCE_END = re.compile(r"[。！？；!?\n]|\.(?=\s)")
@@ -240,7 +259,19 @@ async def speech_phrases(queue):
 
 
 async def realtime(socket: WebSocket, *, dialog: bool):
-    from .main import actor, infer, ready, store
+    from .main import actor, bearer_identity, infer, ready, require_loopback_console, store
+
+    requested_filter = socket.query_params.get("speaker_filter", "0")
+    requested_focus = socket.query_params.get("speaker_focus", "0")
+    if (requested_filter not in {"0", "1"} or
+            len(socket.query_params.getlist("speaker_filter")) > 1 or
+            (requested_filter == "1" and not dialog) or requested_focus not in {"0", "1"} or
+            len(socket.query_params.getlist("speaker_focus")) > 1 or
+            (requested_focus == "1" and requested_filter != "1")):
+        await socket.close(code=1008)
+        return
+    speaker_filter = requested_filter == "1"
+    speaker_focus = requested_focus == "1"
 
     origin = socket.headers.get("origin")
     scheme = "https" if socket.url.scheme == "wss" else "http"
@@ -249,6 +280,8 @@ async def realtime(socket: WebSocket, *, dialog: bool):
         await socket.close(code=1008)
         return
     try:
+        if speaker_focus:
+            require_loopback_console(socket, "speaker_focus_local_only")
         owner = actor(socket)
         ready(socket)
     except HTTPException:
@@ -264,20 +297,26 @@ async def realtime(socket: WebSocket, *, dialog: bool):
     config = llm_config()
     llm_enabled = bool(dialog and config["base_url"] and config["model"])
     disable_thinking = os.getenv("LLM_DISABLE_THINKING") == "1"
-    partial_enabled = not (dialog and state.runtime.device == "CPU")
+    partial_enabled = not speaker_filter and not (dialog and state.runtime.device == "CPU")
     generation = 0
     interrupted_turn = None
     playback = ReplyPlayback()
     candidate_utterance = False
     confirmation = None
     early_confirmation = None
+    speaker_check = None
+    focus_check = None
+    focus_started = None
+    focus_cut = None
     utterance = 0
     task = None
     partial = None
     send_lock = asyncio.Lock()
 
-    async def emit(event, **fields):
+    async def emit(event, *, expected_utterance=None, **fields):
         async with send_lock:
+            if expected_utterance is not None and expected_utterance != utterance:
+                return
             if fields.get("turn") == interrupted_turn and interrupted_turn is not None and event != "reply.interrupted":
                 return
             await socket.send_json({"type": event, **fields})
@@ -435,14 +474,17 @@ async def realtime(socket: WebSocket, *, dialog: bool):
         return turn
 
     async def button_interrupt(target):
-        nonlocal interrupted_turn, segmenter, candidate_utterance
+        nonlocal interrupted_turn, segmenter, candidate_utterance, utterance, focus_cut
         if type(target) is not int or target < 1 or target != generation:
             status = "ignored"
         elif target == interrupted_turn:
             status = "already_interrupted"
         else:
             interrupted_turn = target
-            for pending in (task, partial, confirmation, early_confirmation):
+            if speaker_filter:
+                utterance += 1
+            focus_cut = None
+            for pending in (task, partial, confirmation, early_confirmation, speaker_check, focus_check):
                 if pending and not pending.done():
                     pending.cancel()
             playback.reset()
@@ -489,13 +531,128 @@ async def realtime(socket: WebSocket, *, dialog: bool):
         candidate_utterance = False
         await interrupt()
 
+    async def speaker_verdict(raw):
+        from .speaker import VoiceprintError
+        speaker = getattr(state, "speaker", None)
+        if speaker is None:
+            return "unavailable"
+        try:
+            return (await speaker.run(speaker.verify_pcm, owner, raw)).get("status")
+        except asyncio.CancelledError:
+            raise
+        except VoiceprintError as error:
+            return error.reason
+        except Exception as error:
+            # Avoid exposing errors or data from the biometric model/storage to clients.
+            logger.warning("Realtime speaker verification failed: %s", type(error).__name__)
+            return "unavailable"
+
+    async def focus_outcome(result, utterance_id, *, began=None, early=False, input_ended=False):
+        fields = {"result": result}
+        if result == "interrupted" and began is not None:
+            fields.update(early=early, decision_ms=round(max(0, time.perf_counter() - began) * 1000, 1))
+        if input_ended:
+            fields["input_ended"] = True
+        await emit("focus.outcome", expected_utterance=utterance_id, **fields)
+
+    async def focus_peek(raw, turn, utterance_id, began):
+        nonlocal focus_cut
+        # A verified prefix may stop the old playback only. Never send that prefix
+        # to history or dialogue, and still verify the complete utterance separately.
+        if await speaker_verdict(raw) != "match":
+            return
+        try:
+            text = await recognize(raw, True, lambda _: None, persist=False)
+        except (HTTPException, ValueError):
+            return
+        except Exception as error:
+            logger.info("Focus confirmation skipped: %s", type(error).__name__)
+            return
+        if (turn != generation or utterance_id != utterance or not candidate_utterance
+                or not playback.speech_gate_required()
+                or focus_intent(text) == "acknowledgement"
+                or not (is_stop_command(text) or INTERRUPTION_CUE.match(text.strip()))):
+            return
+        focus_cut = utterance_id
+        await interrupt()
+        await focus_outcome("interrupted", utterance_id, began=began, early=True)
+
+    async def finish_focused(raw, turn, utterance_id, endpoint, last_voice, endpoint_type, began, cut):
+        nonlocal task
+        timings = {}
+        try:
+            text = await recognize(raw, True, lambda name: timings.setdefault(name, time.perf_counter()),
+                                   persist=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.info("Focus final confirmation skipped: %s", type(error).__name__)
+            if turn == generation:
+                await focus_outcome("unavailable", utterance_id, input_ended=cut)
+            return
+        if turn != generation or utterance_id != utterance:
+            return
+        intent = focus_intent(text)
+        if intent not in {"stop", "content"}:
+            await focus_outcome(intent, utterance_id, input_ended=cut)
+            return
+        if not cut:
+            turn = await interrupt()
+            await focus_outcome("interrupted", utterance_id, began=began)
+        if turn != generation or utterance_id != utterance:
+            return
+        if intent == "stop":
+            await focus_outcome("stopped", utterance_id, input_ended=True)
+            return
+        if llm_enabled:
+            playback.begin()
+        task = asyncio.create_task(process(raw, turn, True, endpoint, last_voice, endpoint_type,
+                                           confirmed_text=text, timings=timings))
+
+    async def verify_utterance(raw, turn, utterance_id, guarded, endpoint, last_voice, endpoint_type,
+                               *, began=None, cut=False):
+        nonlocal task
+        verdict = await speaker_verdict(raw)
+        if turn != generation or utterance_id != utterance:
+            return
+        if verdict != "match":
+            reason = verdict if verdict in ("no_match", "too_short", "not_enrolled") else "unavailable"
+            await emit("speaker.rejected", reason=reason, expected_utterance=utterance_id)
+            if speaker_focus and guarded:
+                await focus_outcome(reason, utterance_id, input_ended=cut)
+            return
+        if guarded:
+            if speaker_focus:
+                await finish_focused(raw, turn, utterance_id, endpoint, last_voice, endpoint_type, began, cut)
+            else:
+                await confirm_interruption(raw, turn, utterance_id, endpoint, last_voice, endpoint_type)
+            return
+        new_turn = await interrupt()
+        if new_turn != generation or new_turn == interrupted_turn or utterance_id != utterance:
+            return
+        if llm_enabled:
+            playback.begin()
+        task = asyncio.create_task(process(raw, new_turn, True, endpoint, last_voice, endpoint_type))
+
     def finish_utterance(raw, endpoint_type):
-        nonlocal task, confirmation, candidate_utterance
+        nonlocal task, confirmation, candidate_utterance, speaker_check
         if partial:
             partial.cancel()
         endpoint = time.perf_counter()
         last_voice = segmenter.last_voiced_at
-        if candidate_utterance:
+        if speaker_filter:
+            guarded = candidate_utterance
+            candidate_utterance = False
+            # Do not cancel a committed early stop while it is publishing its events.
+            cut = focus_cut == utterance
+            if focus_check and not focus_check.done() and not cut:
+                focus_check.cancel()
+            if speaker_check and not speaker_check.done():
+                speaker_check.cancel()
+            speaker_check = asyncio.create_task(verify_utterance(
+                raw, generation, utterance, guarded, endpoint, last_voice, endpoint_type,
+                began=focus_started or endpoint, cut=cut))
+        elif candidate_utterance:
             candidate_utterance = False
             if early_confirmation and not early_confirmation.done():
                 early_confirmation.cancel()
@@ -511,11 +668,32 @@ async def realtime(socket: WebSocket, *, dialog: bool):
     try:
         await socket.accept()
         await emit("ready", input_rate=SAMPLE_RATE, output_rate=24000, frame_bytes=FRAME_BYTES,
-                   llm=llm_enabled, playback_guard=dialog, button_interrupt=dialog)
+                   llm=llm_enabled, playback_guard=dialog, button_interrupt=dialog,
+                   **({"speaker_filter": True} if speaker_filter else {}),
+                   **({"speaker_focus": True} if speaker_focus else {}))
+        managed_key = owner.startswith("app_")
+        next_check = time.monotonic()
+        idle_since = time.monotonic()
         while True:
-            packet = await asyncio.wait_for(socket.receive(), timeout=120)
+            now = time.monotonic()
+            if managed_key and now >= next_check:
+                identity = await asyncio.to_thread(bearer_identity, socket)
+                if identity is None or identity["owner"] != owner:
+                    await socket.close(code=1008)
+                    break
+                next_check = now + INTEGRATION_KEY_RECHECK_SECONDS
+            if now - idle_since >= 120:
+                await socket.close(code=1000)
+                break
+            try:
+                packet = await asyncio.wait_for(socket.receive(), timeout=INTEGRATION_KEY_RECHECK_SECONDS if managed_key else 120)
+            except TimeoutError:
+                if managed_key:
+                    continue
+                raise
             if packet["type"] == "websocket.disconnect":
                 break
+            idle_since = time.monotonic()
             raw = packet.get("bytes")
             if raw is not None:
                 if len(raw) != FRAME_BYTES:
@@ -525,14 +703,26 @@ async def realtime(socket: WebSocket, *, dialog: bool):
                 event, audio = await asyncio.to_thread(segmenter.feed, raw, protected)
                 if event == "start":
                     utterance += 1
+                    candidate_utterance = protected or playback.speech_gate_required()
+                    if speaker_filter:
+                        # Any early decision is controller-only; the full utterance still
+                        # needs identity verification before creating dialogue or history.
+                        focus_started = time.perf_counter() if speaker_focus and candidate_utterance else None
+                        focus_cut = None
+                        if focus_check and not focus_check.done():
+                            focus_check.cancel()
+                        if speaker_check and not speaker_check.done():
+                            speaker_check.cancel()
+                        continue
                     if early_confirmation and not early_confirmation.done():
                         early_confirmation.cancel()
-                    candidate_utterance = protected or playback.speech_gate_required()
                     if not candidate_utterance:
                         if confirmation and not confirmation.done():
                             confirmation.cancel()
                         await interrupt()
-                elif event == "partial" and candidate_utterance:
+                elif event == "focus.peek" and speaker_focus and candidate_utterance and focus_started is not None:
+                    focus_check = asyncio.create_task(focus_peek(audio, generation, utterance, focus_started))
+                elif event == "partial" and not speaker_filter and candidate_utterance:
                     if not early_confirmation or early_confirmation.done():
                         early_confirmation = asyncio.create_task(check_open_utterance(audio, generation, utterance))
                 elif event == "partial" and partial_enabled and not candidate_utterance and (not partial or partial.done()):
@@ -559,7 +749,8 @@ async def realtime(socket: WebSocket, *, dialog: bool):
         await socket.close(code=1000)
     finally:
         state.realtime_connections -= 1
-        for pending in (task, partial, confirmation, early_confirmation):
-            if pending:
-                pending.cancel()
-        await asyncio.gather(*(pending for pending in (task, partial, confirmation, early_confirmation) if pending), return_exceptions=True)
+        remaining = tuple(pending for pending in (task, partial, confirmation, early_confirmation, speaker_check, focus_check)
+                          if pending is not None)
+        for pending in remaining:
+            pending.cancel()
+        await asyncio.gather(*remaining, return_exceptions=True)

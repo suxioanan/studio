@@ -41,10 +41,86 @@ class Store:
                 );
                 INSERT OR IGNORE INTO storage_policy (id) VALUES (1);
                 CREATE TABLE IF NOT EXISTS pending_file_deletions (path TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS voice_replicas (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, consent_kind TEXT NOT NULL CHECK(consent_kind IN ('self','authorized')),
+                    created_at REAL NOT NULL, sealed BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS transcription_jobs (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, request_key TEXT NOT NULL, signature TEXT NOT NULL,
+                    name TEXT NOT NULL, language TEXT NOT NULL, status TEXT NOT NULL, source_bytes INTEGER NOT NULL,
+                    created_at REAL NOT NULL, expires_at REAL NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+                    total INTEGER, error TEXT, segments TEXT NOT NULL DEFAULT '[]', UNIQUE(owner, request_key)
+                );
+                CREATE INDEX IF NOT EXISTS transcription_job_work ON transcription_jobs(status, created_at);
+                CREATE TABLE IF NOT EXISTS subtitle_versions (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL, version INTEGER NOT NULL,
+                    created_at REAL NOT NULL, restored_from TEXT, cues TEXT NOT NULL,
+                    UNIQUE(job_id, version)
+                );
+                CREATE TABLE IF NOT EXISTS subtitle_publications (
+                    job_id TEXT NOT NULL, recipient TEXT NOT NULL, version_id TEXT NOT NULL, published_at REAL NOT NULL,
+                    PRIMARY KEY(job_id, recipient)
+                );
+                CREATE TRIGGER IF NOT EXISTS purge_subtitles_with_job AFTER DELETE ON transcription_jobs
+                BEGIN
+                    DELETE FROM subtitle_publications WHERE job_id=OLD.id;
+                    DELETE FROM subtitle_versions WHERE job_id=OLD.id;
+                END;
+                CREATE TABLE IF NOT EXISTS integration_apps (
+                    id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+                    access TEXT NOT NULL CHECK(access IN ('none','identify','manage','all')),
+                    requests_per_minute INTEGER NOT NULL CHECK(requests_per_minute=-1 OR requests_per_minute BETWEEN 1 AND 600),
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS integration_keys (
+                    id TEXT PRIMARY KEY, application_id TEXT NOT NULL, hash TEXT UNIQUE,
+                    created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL,
+                    FOREIGN KEY(application_id) REFERENCES integration_apps(id)
+                );
+                CREATE INDEX IF NOT EXISTS integration_key_application ON integration_keys(application_id);
+                CREATE TABLE IF NOT EXISTS speaker_key_access (
+                    key_id TEXT PRIMARY KEY, access TEXT NOT NULL CHECK(access IN ('identify','manage','all'))
+                );
+                CREATE TABLE IF NOT EXISTS speaker_profiles (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, label TEXT NOT NULL,
+                    created_at REAL NOT NULL, model TEXT NOT NULL, sealed BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS speaker_profiles_owner ON speaker_profiles(owner);
+                CREATE TABLE IF NOT EXISTS speaker_profile_grants (
+                    profile_id TEXT NOT NULL, key_id TEXT NOT NULL, consent_at REAL NOT NULL,
+                    PRIMARY KEY(profile_id, key_id)
+                );
+                CREATE INDEX IF NOT EXISTS speaker_profile_grants_key ON speaker_profile_grants(key_id);
+                CREATE TABLE IF NOT EXISTS voiceprints (
+                    owner TEXT PRIMARY KEY, revision TEXT NOT NULL, model TEXT, sealed BLOB
+                );
                 CREATE TABLE IF NOT EXISTS metrics (
                     kind TEXT, created REAL, latency REAL, ok INTEGER
                 );
             """)
+
+            # Extend the SQLite CHECK constraint without changing existing key scopes.
+            db.execute("BEGIN IMMEDIATE")
+            app_schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='integration_apps'").fetchone()[0]
+            if "requests_per_minute=-1" not in app_schema:
+                # Keep the final table name so credential and grant references stay valid.
+                db.execute("""CREATE TABLE integration_apps_new (
+                    id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+                    access TEXT NOT NULL CHECK(access IN ('none','identify','manage','all')),
+                    requests_per_minute INTEGER NOT NULL CHECK(requests_per_minute=-1 OR requests_per_minute BETWEEN 1 AND 600),
+                    created_at REAL NOT NULL
+                )""")
+                db.execute("INSERT INTO integration_apps_new SELECT id,name,access,requests_per_minute,created_at FROM integration_apps")
+                db.execute("DROP TABLE integration_apps")
+                db.execute("ALTER TABLE integration_apps_new RENAME TO integration_apps")
+            schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='speaker_key_access'").fetchone()[0]
+            if "'all'" not in schema:
+                db.execute("ALTER TABLE speaker_key_access RENAME TO speaker_key_access_before_all")
+                db.execute("""CREATE TABLE speaker_key_access (
+                    key_id TEXT PRIMARY KEY, access TEXT NOT NULL CHECK(access IN ('identify','manage','all'))
+                )""")
+                db.execute("INSERT INTO speaker_key_access SELECT key_id, access FROM speaker_key_access_before_all")
+                db.execute("DROP TABLE speaker_key_access_before_all")
 
     @contextmanager
     def connect(self):
@@ -55,6 +131,47 @@ class Store:
                 yield db
         finally:
             db.close()
+
+    def voiceprint(self, owner):
+        with self.connect() as db:
+            return db.execute(
+                "SELECT revision,model,sealed FROM voiceprints WHERE owner=?", (owner,),
+            ).fetchone()
+
+    def write_voiceprint(self, owner, model, sealed, expected):
+        with self.connect() as db:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("BEGIN IMMEDIATE")
+            if owner != "admin" and not db.execute(
+                "SELECT 1 FROM keys WHERE id=? UNION ALL SELECT 1 FROM integration_apps WHERE id=?", (owner, owner),
+            ).fetchone():
+                return False
+            current = db.execute("SELECT revision FROM voiceprints WHERE owner=?", (owner,)).fetchone()
+            if (current["revision"] if current else None) != expected:
+                return False
+            db.execute('''INSERT INTO voiceprints VALUES (?,?,?,?)
+                ON CONFLICT(owner) DO UPDATE SET revision=excluded.revision,model=excluded.model,sealed=excluded.sealed''',
+                (owner, uuid4().hex, model, sealed))
+            return True
+
+    def delete_voiceprint(self, owner):
+        with self.connect() as db:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute('''INSERT INTO voiceprints VALUES (?,?,NULL,NULL)
+                ON CONFLICT(owner) DO UPDATE SET revision=excluded.revision,model=NULL,sealed=NULL''',
+                (owner, uuid4().hex))
+
+    def revoke_key(self, owner):
+        with self.connect() as db:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM keys WHERE id=?", (owner,))
+            db.execute("DELETE FROM transcription_jobs WHERE owner=?", (owner,))
+            db.execute("DELETE FROM voiceprints WHERE owner=?", (owner,))
+            db.execute("DELETE FROM speaker_profile_grants WHERE key_id=? OR profile_id IN "
+                       "(SELECT id FROM speaker_profiles WHERE owner=?)", (owner, owner))
+            db.execute("DELETE FROM speaker_profiles WHERE owner=?", (owner,))
+            db.execute("DELETE FROM speaker_key_access WHERE key_id=?", (owner,))
 
     def get_reply_voice(self):
         with self.connect() as db:
@@ -73,7 +190,8 @@ class Store:
             return policy
 
     def audio_bytes(self, db):
-        size = 0
+        size = db.execute("SELECT COALESCE(sum(source_bytes),0) FROM transcription_jobs").fetchone()[0]
+        size += db.execute("SELECT COALESCE(sum(length(sealed)),0) FROM voice_replicas").fetchone()[0]
         for (filename,) in db.execute(
             "SELECT path FROM history WHERE path IS NOT NULL UNION SELECT path FROM pending_file_deletions"
         ):

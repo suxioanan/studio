@@ -1,9 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { getVoiceprintState, type VoiceprintState } from './speakerApi'
 
-defineEmits<{ 'configure-voice': [] }>()
+defineEmits<{ 'configure-voice': [], 'configure-speaker': [] }>()
 
-const active = ref(false), error = ref(''), final = ref(''), partial = ref('')
+const active = ref(false), connecting = ref(false), error = ref(''), final = ref(''), partial = ref('')
+const filterSpeaker = ref(false), speakerNotice = ref(''), speakerReady = ref<VoiceprintState>()
+const focusMode = ref(false), focusActive = ref(false)
+const loopback = ['localhost', '[::1]', '::1'].includes(location.hostname) ||
+  /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(location.hostname)
+const focusStats = ref({ rejected: 0, short: 0, acknowledgement: 0, unclear: 0, interrupted: 0,
+  early: 0, unavailable: 0, decisionMs: null as number | null })
+const speakerStatusFailure = ref(false)
+const speakerStatusRequest = new AbortController()
+const roomBusy = computed(() => active.value || connecting.value)
+const speakerFilterReady = computed(() => speakerReady.value?.available === true && speakerReady.value.enrolled)
+let connectionVersion = 0
+let disposed = false
 const inputStatus = ref('')
 const canStopReply = ref(false), manualInterrupt = ref(false)
 const answer = ref(''), preparingReply = ref(false), enabled = ref(false), model = ref(''), mode = ref('dialog')
@@ -43,6 +56,10 @@ let playbackGuard = false
 let expectsReply = false
 
 onMounted(async () => {
+  void getVoiceprintState(speakerStatusRequest.signal).then(
+    state => { speakerReady.value = state },
+    () => { if (!speakerStatusRequest.signal.aborted) speakerStatusFailure.value = true },
+  )
   try {
     const response = await fetch('/api/realtime/status')
     if (response.ok) ({ enabled: enabled.value, model: model.value } = await response.json())
@@ -90,8 +107,11 @@ function interruptReply() {
 }
 
 function close(drainAudio = false) {
-  socket?.close()
+  connectionVersion++
+  const connection = socket
   socket = undefined
+  connection?.close()
+  connecting.value = false
   tracks?.getTracks().forEach(track => track.stop())
   tracks = undefined
   if (capture) void capture.close()
@@ -101,6 +121,7 @@ function close(drainAudio = false) {
   preparingReply.value = false
   pendingReply = ''
   inputStatus.value = ''
+  if (!drainAudio) speakerNotice.value = ''
   canStopReply.value = false
   active.value = false
 }
@@ -143,9 +164,18 @@ function play(raw: ArrayBuffer) {
 }
 
 async function connect() {
+  const version = ++connectionVersion
+  connecting.value = true
+  const gated = mode.value === 'dialog' && filterSpeaker.value
+  const focused = gated && loopback && focusMode.value
+  focusActive.value = false
+  focusStats.value = { rejected: 0, short: 0, acknowledgement: 0, unclear: 0, interrupted: 0,
+    early: 0, unavailable: 0, decisionMs: null }
+  if (gated && !speakerFilterReady.value) throw new Error('请先登记声纹并确认服务可用。')
   stopPlayback()
   error.value = ''
   inputStatus.value = ''
+  speakerNotice.value = ''
   partial.value = final.value = answer.value = ''
   preparingReply.value = false
   pendingReply = ''
@@ -162,37 +192,91 @@ async function connect() {
   expectsReply = false
   playback ??= new AudioContext()
   await playback.resume()
+  if (disposed || version !== connectionVersion) throw new Error('实时连接已取消')
   const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
   const path = mode.value === 'dialog' ? '/v1/realtime' : '/v1/audio/transcriptions/realtime'
-  const connection = new WebSocket(protocol + '//' + location.host + path)
+  const connection = new WebSocket(protocol + '//' + location.host + path + (focused ? '?speaker_filter=1&speaker_focus=1' : gated ? '?speaker_filter=1' : ''))
   socket = connection
   connection.binaryType = 'arraybuffer'
-  connection.onclose = () => {
-    if (socket === connection) {
-      error.value ||= replyComplete
-        ? '实时连接已断开，已收到的回复音频会继续播完。'
-        : '实时连接已断开。已收到的音频会继续播放，后续语音可能未送达。'
-      close(true)
-    }
-  }
   await new Promise<void>((resolve, reject) => {
-    connection.onerror = () => reject(new Error('无法连接实时服务'))
-    const timer = setTimeout(() => reject(new Error('实时连接超时')), 5000)
+    let ready = false
+    const settle = (failure?: Error) => {
+      clearTimeout(timer)
+      if (failure) reject(failure)
+      else resolve()
+    }
+    const timer = setTimeout(() => settle(new Error('实时连接超时')), 5000)
+    connection.onerror = () => settle(new Error('无法连接实时服务'))
+    connection.onclose = () => {
+      if (!ready) settle(new Error(gated
+        ? '实时声纹过滤未能启动，请检查声纹状态。'
+        : '实时服务连接已关闭'))
+      if (socket === connection) {
+        if (ready) error.value ||= replyComplete
+          ? '实时连接已断开，已收到的回复音频会继续播完。'
+          : '实时连接已断开。已收到的音频会继续播放，后续语音可能未送达。'
+        close(ready)
+      }
+    }
     connection.onmessage = event => {
       if (socket !== connection) return
       if (typeof event.data !== 'string') {
-        if (mutedTurn !== currentTurn) play(event.data)
+        if (ready && mutedTurn !== currentTurn) play(event.data)
         return
       }
-      const message = JSON.parse(event.data)
-      if (message.type === 'ready') {
-        clearTimeout(timer)
+      let message
+      try { message = JSON.parse(event.data) }
+      catch { return }
+      if (!message || typeof message !== 'object' || (!ready && message.type !== 'ready')) return
+      if (message.type === 'ready' && !ready) {
+        if (gated && message.speaker_filter !== true) {
+          settle(new Error('服务端未确认声纹过滤，已停止连接。'))
+          close()
+          return
+        }
+        if (focused && message.speaker_focus !== true) {
+          settle(new Error('服务端未确认专注对话，已停止连接。'))
+          close()
+          return
+        }
+        ready = true
+        focusActive.value = focused
         playbackGuard = message.playback_guard === true
         expectsReply = message.llm === true
         manualInterrupt.value = message.button_interrupt === true
         active.value = true
-        resolve()
+        connecting.value = false
+        settle()
+      } else if (message.type === 'speaker.rejected' && gated) {
+        // 拒绝方语音不是新轮次；旧轮次的回复和音频播放不能被清空。
+        const descriptions: Record<string, string> = {
+          no_match: '这段声音与登记声纹不匹配，未交给助手。',
+          too_short: '这段声音太短，未交给助手。请说一句较完整的话。',
+          unavailable: '声纹服务不可用，这段声音未交给助手。',
+          not_enrolled: '未找到本人声纹，这段声音未交给助手。',
+        }
+        speakerNotice.value = descriptions[message.reason] || '未能通过声纹验证，这段声音未交给助手。'
+      } else if (message.type === 'focus.outcome' && focused) {
+        const stats = focusStats.value
+        switch (message.result) {
+          case 'no_match': stats.rejected++; break
+          case 'too_short': stats.short++; break
+          case 'acknowledgement': stats.acknowledgement++; break
+          case 'unclear': stats.unclear++; break
+          case 'not_enrolled':
+          case 'unavailable': stats.unavailable++; break
+          case 'interrupted':
+            stats.interrupted++
+            if (message.early === true) stats.early++
+            if (typeof message.decision_ms === 'number' && Number.isFinite(message.decision_ms)
+              && message.decision_ms >= 0) stats.decisionMs = message.decision_ms
+            break
+        }
+        if (message.input_ended === true) {
+          inputStatus.value = message.result === 'stopped' ? '已停止播报。' : ''
+        }
       } else if (message.type === 'speech.start') {
+        speakerNotice.value = ''
         stopPlayback(true)
         currentTurn = message.turn
         mutedTurn = undefined
@@ -278,8 +362,9 @@ async function testFile(event: Event) {
     } finally {
       await context.close()
     }
-  } catch (failure) { error.value = (failure as Error).message; close() }
-  finally { input.value = '' }
+  } catch (failure) {
+    if (!disposed) { error.value = (failure as Error).message; close() }
+  } finally { input.value = '' }
 }
 
 async function startMic() {
@@ -306,28 +391,65 @@ async function startMic() {
     }
     source.connect(processor)
     processor.connect(context.destination)
-  } catch (failure) { error.value = (failure as Error).message; close() }
+  } catch (failure) {
+    if (!disposed) { error.value = (failure as Error).message; close() }
+  }
 }
 
-onBeforeUnmount(() => { close(); if (playback) void playback.close() })
+onBeforeUnmount(() => {
+  disposed = true
+  speakerStatusRequest.abort()
+  close()
+  if (playback) void playback.close()
+})
 </script>
 
 <template>
   <p>{{ enabled ? 'LLM 已配置 · ' + model : 'LLM 待配置，可以独立使用实时转录。' }}</p>
   <button type="button" @click="$emit('configure-voice')">配置回复声音</button>
-  <label>模式<select v-model="mode" :disabled="active"><option value="dialog">实时对话</option><option value="transcribe">实时转录</option></select></label>
-  <button :disabled="active || !microphone" @click="startMic">开始麦克风</button>
+  <label>模式<select v-model="mode" :disabled="roomBusy"><option value="dialog">实时对话</option><option value="transcribe">实时转录</option></select></label>
+  <template v-if="mode === 'dialog'">
+    <label><input v-model="filterSpeaker" type="checkbox" :disabled="roomBusy || !speakerFilterReady">只响应已登记的声音</label>
+    <small v-if="speakerStatusFailure">暂时无法读取声纹状态。</small>
+    <small v-else-if="speakerReady && !speakerFilterReady">
+      {{ speakerReady.available ? '需要先登记本人声纹。' : '声纹服务未就绪；普通实时对话仍可用。' }}
+    </small>
+    <small v-else>默认关闭。开启后不匹配或太短的语音不会交给助手。</small>
+    <template v-if="loopback && filterSpeaker">
+      <label><input v-model="focusMode" type="checkbox" :disabled="roomBusy || !speakerFilterReady">专注对话</label>
+      <small>播报中，未匹配的声音和「嗯」「好的」不会主动停播。清楚的本人停播指令可提前生效；太短时请用「打断回复」。不是身份认证。</small>
+    </template>
+    <button type="button" :disabled="roomBusy" @click="$emit('configure-speaker')">管理声纹</button>
+  </template>
+  <button :disabled="roomBusy || !microphone" @click="startMic">开始麦克风</button>
   <button v-if="manualInterrupt" :disabled="!active || !canStopReply" @click="interruptReply">打断回复</button>
   <button :disabled="!active" @click="close()">断开</button>
   <p v-if="playbackGuard && active"><small>回复播放时，可以直接提问，或点击「打断回复」立即停播。</small></p>
-  <label>使用音频文件调试<input type="file" accept="audio/*" @change="testFile"></label>
+  <label>使用音频文件调试<input type="file" accept="audio/*" :disabled="connecting" @change="testFile"></label>
   <small v-if="!microphone">当前浏览器地址无法使用麦克风，可用音频文件或在 Mac 上打开 127.0.0.1。</small>
   <p v-if="inputStatus" role="status">{{ inputStatus }}</p>
+  <p v-if="speakerNotice" role="status">{{ speakerNotice }}</p>
   <p v-if="error" class="error" role="alert">{{ error }}</p>
   <p v-if="final" style="white-space: pre-wrap">{{ final }}</p>
   <p v-if="partial"><em>{{ partial }}</em></p>
   <p v-if="preparingReply" role="status">正在生成语音…</p>
   <p v-if="answer">{{ answer }}</p>
+  <details v-if="focusActive" open>
+    <summary>专注对话验收（本次会话）</summary>
+    <dl>
+      <dt>拒绝的未匹配语音</dt><dd data-testid="focus-rejected">{{ focusStats.rejected }}</dd>
+      <dt>忽略的简短应声</dt><dd data-testid="focus-ack">{{ focusStats.acknowledgement }}</dd>
+      <dt>未判断为插话</dt><dd>{{ focusStats.unclear }}</dd>
+      <dt>太短，无法判断</dt><dd>{{ focusStats.short }}</dd>
+      <dt>声纹或识别服务不可用</dt><dd>{{ focusStats.unavailable }}</dd>
+      <dt>确认插话</dt><dd data-testid="focus-interrupted">{{ focusStats.interrupted }}（提前 {{ focusStats.early }}）</dd>
+      <template v-if="focusStats.decisionMs !== null">
+        <dt>最近一次：服务端检测语音至发出停播事件</dt>
+        <dd data-testid="focus-decision">{{ focusStats.decisionMs.toFixed(1) }} ms</dd>
+      </template>
+    </dl>
+    <small>这些是系统判定次数，不是准确率；浏览器真正清空音源的耗时见下方「实时链路计时」。</small>
+  </details>
   <details v-if="timingRows.length || playbackTiming || stopTiming" open>
     <summary>实时链路计时</summary>
     <dl>

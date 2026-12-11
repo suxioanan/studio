@@ -64,7 +64,29 @@ caddy run --config deploy/caddy/Caddyfile
 
 用外部设备打开配置好的 HTTPS 地址并在语音识别页面验证录音许可和识别结果。局域网 HTTP 支持文件上传识别和语音合成。手机等外部设备通过普通 HTTP 访问时，浏览器一般会限制麦克风访问。使用 Caddy 时可通过 `STUDIO_HOST=127.0.0.1` 将后端限制为本机监听。
 
+## 声纹与分说话人转录
+
+控制台可选用本地声纹登记、实时通话过滤和匿名说话人转录。默认不启用通话过滤；依赖、模型、密钥文件与验收见 [Studio 声纹部署说明](docs/Studio-Voice-Speaker.md)。经本人同意录入其他人时使用独立的多人声纹库，调用与授权见 [多人声纹第三方 API](docs/Studio-Voice-Speaker-API.md)。
+
+### Studio Voice 工作台
+
+- **语音指令**：本机按住说指令，支持暂停配音、播放当前结果中的指定段和查询最近转录进度；见 [语音指令](docs/Studio-Voice-Commands.md)。
+
+- **声音复刻**：Apple Silicon Mac 本机使用已获授权的参考音频生成标注为合成的语音，见 [声音复刻](docs/Studio-Voice-Replica.md)。
+
+- **转录任务**：长录音普通转录，支持批量提交、关页后继续处理和 SRT/VTT 字幕校对导出。第三方轮询、幂等和保留期限见 [异步转录任务](docs/Studio-Voice-Async-Transcription.md)。
+
+- **多人声纹库**：录入或更新同一人的模板时，按段查看录音质量问题。重新录入时，第四段不参与建模，独立用来比较现有模板和候选模板。单次结果只反映这一次测试，不是准确率。保留已有第三方授权仍需要本人同意。
+- **第三方接入测试**：用业务用户名、专用 API Key 和经本人同意的测试音频，走同一服务真实的第三方鉴权和比对。只测试当前 Studio 实例，不把请求转给外部服务。看错误原因、调用量、失败率与限流；诊断统计不记录录音或明文密钥。
+- **多人转录编辑**：在「语音识别」选择区分说话人。点时间定位原音，修改文字、整理匿名标签，再导出带时间戳的字幕或 JSON。编辑稿在当前浏览器页面中，不会自动加入声纹库或修改历史。
+
+本地验收：安装开发测试所需的 Playwright（和 Chromium），在仓库根目录运行
+`./scripts/check_speaker_workspace.sh`。macOS 上可另外传 `--real-model` 用系统合成测试语音跑真实模型，不用真人录音或业务密钥。
+若 Playwright 不在 `web/node_modules`，可用 `STUDIO_PLAYWRIGHT_MODULE` 指向已有的测试模块入口。
+
 ## 接口验证
+
+第三方接入前，按 [HTTPS 接入验收](docs/Studio-Voice-Partner-Acceptance.md) 在本机做隔离演练，再从实际调用环境复测。
 
 `scripts/verify_api.py` 使用临时库验证 OpenAI Python SDK、VAD、登录、密钥撤销、历史记录隔离和四种存储策略。需要可访问 Metal GPU，且 `data/samples/zh-smoke.wav` 已准备。
 

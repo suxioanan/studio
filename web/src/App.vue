@@ -1,23 +1,70 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import Realtime from './Realtime.vue'
 import ReplyVoice from './ReplyVoice.vue'
+import VoiceReplicas from './VoiceReplicas.vue'
+import TranscriptionJobs from './TranscriptionJobs.vue'
+import ThirdPartyApps from './ThirdPartyApps.vue'
+import VoiceCommandControl from './VoiceCommandControl.vue'
+import DiarizationEditor from './DiarizationEditor.vue'
+import Voiceprint from './Voiceprint.vue'
+import SpeakerProfiles from './SpeakerProfiles.vue'
+import SpeakerIntegration from './SpeakerIntegration.vue'
+import { diarizeFile, speakerAccessName, type SpeakerAccess, type SpeakerSegment, type StudioKey } from './speakerApi'
 
 
-const tabs = ['概览', '语音识别', '语音合成', '历史记录', '模型', 'API 密钥', '系统设置', '回复声音', '实时对话']
+const tabs = ['概览', '语音识别', '转录任务', '语音合成', '声音复刻', '历史记录', '模型', 'API 密钥', '系统设置', '回复声音', '声纹管理', '多人声纹库', '第三方应用', '第三方接入测试', '实时对话']
 const page = ref(tabs[0]), logged = ref(false), initialized = ref(true), error = ref('')
 const password = ref(''), setupToken = ref(''), status = ref<any>({}), metrics = ref<any>({})
 const policy = ref<{ retention_days: number | null, quota_mb: number | null, audio_bytes: number } | null>(null)
 const policyNotice = ref('')
-const settings = ref<any>({}), history = ref<any[]>([]), keys = ref<any[]>([]), voices = ref<string[]>([])
+const settings = ref<any>({}), history = ref<any[]>([]), keys = ref<StudioKey[]>([]), voices = ref<string[]>([])
 const voice = ref('zf_xiaobei'), language = ref('z'), asrLanguage = ref('zh'), speed = ref(1.1)
 const languageVoices = computed(() => voices.value.filter(name => name.startsWith(language.value)))
 watch(languageVoices, options => {
   if (options.length && !options.includes(voice.value)) voice.value = options[0]
 })
 const input = ref(''), transcription = ref(''), audio = ref(''), keyName = ref(''), newKey = ref('')
+const confirmAllKey = ref(false)
+const speakerKeyScope = ref<SpeakerAccess>('none'), showNewKey = ref(false), keyNotice = ref('')
+let keyViewVersion = 0
 const file = ref<File>(), busy = ref(false), offset = ref(0), filter = ref('')
-const recorder = ref<MediaRecorder>(), recording = ref(false)
+const recorder = shallowRef<MediaRecorder>(), recording = ref(false)
+const captureStream = shallowRef<MediaStream>()
+let captureVersion = 0
+const recordingPending = ref(false)
+const identifySpeakers = ref(false)
+const speakerCount = ref<number | ''>('')
+const speakerSegments = ref<SpeakerSegment[] | null>(null)
+let diarization: AbortController | undefined
+
+function clearTranscript() {
+  transcription.value = ''
+  speakerSegments.value = null
+}
+watch([file, identifySpeakers, asrLanguage, speakerCount], clearTranscript)
+
+function discardAsrCapture() {
+  captureVersion++
+  const active = recorder.value
+  if (active) {
+    active.ondataavailable = active.onstop = active.onerror = null
+    if (active.state !== 'inactive') active.stop()
+  }
+  recorder.value = undefined
+  captureStream.value?.getTracks().forEach(track => track.stop())
+  captureStream.value = undefined
+  recording.value = recordingPending.value = false
+}
+function clearAsrWork() {
+  discardAsrCapture()
+  diarization?.abort()
+  diarization = undefined
+  file.value = undefined
+  clearTranscript()
+}
+onBeforeUnmount(clearAsrWork)
+watch(logged, active => { if (!active) clearAsrWork() })
 
 async function request(path: string, method = 'GET', body?: any) {
   const headers = body && !(body instanceof FormData) ? { 'Content-Type': 'application/json' } : undefined
@@ -73,7 +120,35 @@ async function loadKeys() {
   keys.value = await (await request('/api/keys')).json()
 }
 
+async function createApiKey() {
+  if (speakerKeyScope.value === 'all' && !confirmAllKey.value) return
+  const version = ++keyViewVersion
+  const body = { name: keyName.value.trim(),
+    ...(speakerKeyScope.value !== 'none' ? { speaker_access: speakerKeyScope.value } : {}) }
+  const created = await (await request('/api/keys', 'POST', body)).json()
+  if (version !== keyViewVersion) return
+  newKey.value = created.key
+  keyName.value = ''
+  speakerKeyScope.value = 'none'
+  confirmAllKey.value = false
+  showNewKey.value = false
+  keyNotice.value = ''
+  await loadKeys()
+}
+
+function clearKeyDraft() {
+  keyViewVersion++
+  newKey.value = ''
+  showNewKey.value = false
+  keyNotice.value = ''
+  keyName.value = ''
+  speakerKeyScope.value = 'none'
+  confirmAllKey.value = false
+}
+
 async function switchPage(tab: string) {
+  if (page.value === '语音识别' && tab !== page.value) clearAsrWork()
+  if (page.value === 'API 密钥' && tab !== page.value) clearKeyDraft()
   page.value = tab
   if (tab === '历史记录') await loadHistory()
   else if (tab === 'API 密钥') await loadKeys()
@@ -82,7 +157,7 @@ async function switchPage(tab: string) {
     policy.value = await (await request('/api/storage/policy')).json()
     policyNotice.value = ''
   }
-  else if (tab !== '回复声音') await refresh()
+  else if (tab !== '回复声音' && tab !== '声纹管理' && tab !== '多人声纹库' && tab !== '第三方接入测试' && tab !== '第三方应用' && tab !== '转录任务' && tab !== '声音复刻') await refresh()
 }
 
 async function savePolicy() {
@@ -98,6 +173,20 @@ async function savePolicy() {
 
 async function recognize() {
   if (!file.value) throw new Error('请选择音频文件')
+  clearTranscript()
+  if (identifySpeakers.value) {
+    const controller = new AbortController()
+    diarization = controller
+    try {
+      const result = await diarizeFile(file.value, asrLanguage.value, speakerCount.value || undefined, controller.signal)
+      if (!controller.signal.aborted) speakerSegments.value = result.segments
+    } catch (failure) {
+      if (!controller.signal.aborted) throw failure
+    } finally {
+      if (diarization === controller) diarization = undefined
+    }
+    return
+  }
   const form = new FormData()
   form.append('file', file.value)
   form.append('language', asrLanguage.value)
@@ -114,24 +203,44 @@ async function synthesize() {
 
 async function record() {
   if (recording.value) { recorder.value?.stop(); return }
+  if (recordingPending.value) return
   if (!navigator.mediaDevices?.getUserMedia) throw new Error('请通过 HTTPS 或本机地址录音')
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+  const version = ++captureVersion
+  recordingPending.value = true
   try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    if (captureVersion !== version) {
+      stream.getTracks().forEach(track => track.stop())
+      return
+    }
+    captureStream.value = stream
     const active = new MediaRecorder(stream)
     const chunks: Blob[] = []
     active.ondataavailable = event => chunks.push(event.data)
+    active.onerror = () => { discardAsrCapture(); error.value = '录音失败，请重试。' }
     active.onstop = () => {
-      stream.getTracks().forEach(track => track.stop())
-      file.value = new File(chunks, 'recording', { type: active.mimeType })
-      recording.value = false
+      if (captureVersion !== version) return
+      const audio = new File(chunks, 'recording', { type: active.mimeType })
+      discardAsrCapture()
+      if (audio.size) file.value = audio
+      else error.value = '未录到音频，请重试。'
     }
-    active.start()
     recorder.value = active
+    active.start()
     recording.value = true
   } catch (failure) {
-    stream.getTracks().forEach(track => track.stop())
-    throw failure
+    if (version === captureVersion) {
+      discardAsrCapture()
+      throw failure
+    }
+  } finally {
+    if (version === captureVersion) recordingPending.value = false
   }
+}
+
+async function copyText(text: string) {
+  if (!navigator.clipboard) throw new Error('当前地址不支持剪贴板，请使用导出。')
+  await navigator.clipboard.writeText(text)
 }
 
 function exportText(text: string) {
@@ -145,7 +254,7 @@ function exportText(text: string) {
 </script>
 
 <template>
-  <header><strong>Studio Voice</strong><span v-if="logged">{{ status.ready ? '模型就绪' : (status.loading ? '模型加载中' : '模型未就绪') }}</span><button v-if="logged" @click="task(async () => { await request('/api/auth/logout', 'POST'); logged = false; newKey = '' })">退出</button></header>
+  <header><strong>Studio Voice</strong><span v-if="logged">{{ status.ready ? '模型就绪' : (status.loading ? '模型加载中' : '模型未就绪') }}</span><button v-if="logged" @click="task(async () => { await request('/api/auth/logout', 'POST'); logged = false; clearKeyDraft() })">退出</button></header>
   <main>
     <p v-if="error && logged" role="alert" class="error">{{ error }}</p>
     <form v-if="!logged" class="login" @submit.prevent="task(login)">
@@ -159,6 +268,7 @@ function exportText(text: string) {
       <nav aria-label="控制台"><button v-for="tab in tabs" :key="tab" :class="{ selected: page === tab }" @click="task(() => switchPage(tab))">{{ tab }}</button></nav>
       <section>
         <h1>{{ page }}</h1>
+        <VoiceCommandControl :page="page" :enabled="Boolean(status.ready) && page !== '实时对话' && !recording && !recordingPending" />
         <template v-if="page === '概览'">
           <button @click="task(refresh)">刷新</button>
           <p>推理队列 {{ status.pending }} · {{ status.device }}</p>
@@ -166,11 +276,22 @@ function exportText(text: string) {
           <p v-else>暂无推理记录</p>
         </template>
         <template v-else-if="page === '语音识别'">
-          <input type="file" accept="audio/*,.m4a,.flac,.webm" @change="file = ($event.target as HTMLInputElement).files?.[0]">
-          <button @click="task(record)">{{ recording ? '停止录音' : '浏览器录音' }}</button>
-          <label>语言<select v-model="asrLanguage"><option value="zh">中文</option><option value="en">英语</option><option value="ja">日语</option></select></label>
-          <button :disabled="busy || !file || recording" @click="task(recognize)">识别</button>
-          <template v-if="transcription"><p class="output">{{ transcription }}</p><button @click="task(async () => { await navigator.clipboard.writeText(transcription) })">复制</button><button @click="exportText(transcription)">导出</button></template>
+          <label>音频文件<input type="file" accept="audio/*,.m4a,.flac,.webm" :disabled="busy || recording"
+            @change="file = ($event.target as HTMLInputElement).files?.[0]"></label>
+          <button type="button" :disabled="busy || recordingPending" @click="task(record)">{{ recording ? '停止录音' : '浏览器录音' }}</button>
+          <label>语言<select v-model="asrLanguage" :disabled="busy"><option value="zh">中文</option><option value="en">英语</option><option value="ja">日语</option></select></label>
+          <label><input v-model="identifySpeakers" type="checkbox" :disabled="busy">区分不同说话人（匿名）</label>
+          <template v-if="identifySpeakers">
+            <label>最多说话人数（可选）
+              <select v-model="speakerCount" :disabled="busy">
+                <option value="">自动判断</option><option v-for="count in 6" :key="count" :value="count">{{ count }} 人</option>
+              </select>
+            </label>
+            <p>只区分本次音频中的说话人，不比对已登记的声纹；多人同时说话时可能不准。请在获得录音参与者同意后使用。</p>
+          </template>
+          <button :disabled="busy || !file || recording" @click="task(recognize)">{{ identifySpeakers ? '分角色转录' : '识别' }}</button>
+          <DiarizationEditor v-if="speakerSegments !== null" :segments="speakerSegments" :audio-file="file" />
+          <template v-if="transcription"><p class="output">{{ transcription }}</p><button @click="task(() => copyText(transcription))">复制</button><button @click="exportText(transcription)">导出</button></template>
         </template>
         <form v-else-if="page === '语音合成'" @submit.prevent="task(synthesize)">
           <label>文本<textarea v-model="input" required maxlength="2000" rows="5"></textarea></label>
@@ -189,9 +310,31 @@ function exportText(text: string) {
         </template>
         <template v-else-if="page === '模型'"><p v-for="model in status.models" :key="model">{{ model }}</p><button @click="task(refresh)">刷新状态</button><button v-for="action in ['load','warmup','unload']" :key="action" :disabled="busy || status.loading || (action === 'load' ? status.ready : !status.ready)" @click="task(async () => { await request('/api/models/' + action, 'POST'); await refresh() })">{{ ({load:'加载',warmup:'预热',unload:'卸载'} as Record<string,string>)[action] }}</button></template>
         <template v-else-if="page === 'API 密钥'">
-          <form @submit.prevent="task(async () => { newKey = (await (await request('/api/keys','POST',{name:keyName})).json()).key; keyName = ''; await loadKeys() })"><label>密钥名称<input v-model="keyName" required maxlength="80"></label><button :disabled="busy">创建</button></form>
-          <p v-if="newKey">仅在此处显示 <code>{{ newKey }}</code></p>
-          <article v-for="key in keys" :key="key.id">{{ key.name }} <button @click="task(async () => { await request('/api/keys/' + key.id, 'DELETE'); await loadKeys() })">撤销</button></article>
+          <form @submit.prevent="task(createApiKey)">
+            <label>密钥名称<input v-model.trim="keyName" required maxlength="80" :disabled="busy"></label>
+            <label>密钥用途
+              <select v-model="speakerKeyScope" :disabled="busy" @change="confirmAllKey = false">
+                <option v-for="(name, scope) in speakerAccessName" :key="scope" :value="scope">{{ name }}</option>
+              </select>
+            </label>
+            <p>普通密钥不能访问多人声纹库；声纹专用密钥只用于多人声纹接口。「所有权限」合并这两类业务 API 权限，不包含控制台管理权限。其他人的声纹仍须逐个授权，只能管理自己录入的档案。</p>
+            <label v-if="speakerKeyScope === 'all'">
+              <input v-model="confirmAllKey" type="checkbox" :disabled="busy">
+              确认创建可调用全部业务 API 的密钥
+            </label>
+            <button :disabled="busy || (speakerKeyScope === 'all' && !confirmAllKey)">创建</button>
+          </form>
+          <div v-if="newKey">
+            <p>密钥只提供这一次，离开页面后不会再次显示。</p>
+            <code>{{ showNewKey ? newKey : '••••••••••••••••' }}</code>
+            <button type="button" :disabled="busy" @click="showNewKey = !showNewKey">{{ showNewKey ? '隐藏密钥' : '查看密钥' }}</button>
+            <button type="button" :disabled="busy" @click="task(async () => { await copyText(newKey); keyNotice = '密钥已复制。' })">复制密钥</button>
+            <small v-if="keyNotice" role="status">{{ keyNotice }}</small>
+          </div>
+          <article v-for="key in keys" :key="key.id">
+            {{ key.name }} · {{ speakerAccessName[key.speaker_access ?? 'none'] }}
+            <button @click="task(async () => { await request('/api/keys/' + encodeURIComponent(key.id), 'DELETE'); await loadKeys() })">撤销</button>
+          </article>
           <a href="/docs">API 文档</a>
         </template>
         <template v-else-if="page === '系统设置'">
@@ -211,7 +354,14 @@ function exportText(text: string) {
         </form>
         </template>
         <ReplyVoice v-else-if="page === '回复声音'" />
-        <Realtime v-else @configure-voice="task(() => switchPage('回复声音'))" />
+        <Voiceprint v-else-if="page === '声纹管理'" />
+        <SpeakerProfiles v-else-if="page === '多人声纹库'" @configure-keys="task(() => switchPage('API 密钥'))" />
+        <VoiceReplicas v-else-if="page === '声音复刻'" />
+        <TranscriptionJobs v-else-if="page === '转录任务'" />
+        <ThirdPartyApps v-else-if="page === '第三方应用'" />
+        <SpeakerIntegration v-else-if="page === '第三方接入测试'" />
+        <Realtime v-else @configure-voice="task(() => switchPage('回复声音'))"
+          @configure-speaker="task(() => switchPage('声纹管理'))" />
       </section>
     </div>
   </main>
